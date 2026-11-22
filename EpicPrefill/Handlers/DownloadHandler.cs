@@ -21,7 +21,9 @@ namespace EpicPrefill.Handlers
         private readonly IPrefillProgress _progress;
         private long _bytesTransferred;
         public long BytesTransferred => Interlocked.Read(ref _bytesTransferred);
-        private int MaxConcurrentRequests => PrefillRun.Current?.Options.MaxConcurrency ?? AppConfig.MaxConcurrentRequests;
+        // A run's pool is sized to the process ceiling so a raised limit has workers to use; the run's
+        // request budget still decides how many requests are in flight.
+        private int MaxConcurrentRequests => PrefillRun.Current?.MaxConcurrentRequests ?? AppConfig.MaxConcurrentRequests;
 
         /// <summary>
         /// The URL/IP Address where the Lancache has been detected.
@@ -152,6 +154,14 @@ namespace EpicPrefill.Handlers
                     // living connection is left alone and only one that stops sending entirely is cut off.
                     using var stallCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     using var permit = PrefillRun.Current == null ? null : await PrefillRun.Current.AcquireAsync(ct);
+
+                    // The pool is wider than the run's limit, so a worker can wait out both waves for its permit.
+                    if (Volatile.Read(ref cacheIsDown) != 0)
+                    {
+                        failedRequests.Add(chunk);
+                        return;
+                    }
+
                     using var response = await _client.SendAsync(requestMessage, HttpCompletionOption.ResponseHeadersRead, stallCts.Token);
                     using Stream responseStream = await response.Content.ReadAsStreamAsync(stallCts.Token);
                     response.EnsureSuccessStatusCode();

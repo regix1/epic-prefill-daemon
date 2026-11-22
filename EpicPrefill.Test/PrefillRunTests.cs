@@ -102,6 +102,84 @@ public sealed class PrefillRunTests
     }
 
     [Fact]
+    public void ABlankCachedRevisionNeverSkipsTheApp()
+    {
+        var protocol = new PrefillProtocol(3);
+        using var budget = new RequestBudget(3);
+        var run = new PrefillRun("run", protocol, new RunOptions
+        {
+            AppIds = ["A"],
+            CachedApps = [new CachedAppInput { AppId = "a", Revision = "" }],
+            MaxConcurrency = 1
+        }, budget, new ItemClaims(), NullProgress.Instance);
+
+        Assert.False(run.IsCached("A", ""));
+    }
+
+    [Fact]
+    public async Task ChangeConcurrencyAnswersLikeCancelAndChangesTheRunsLimit()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var commands = new SocketCommandInterface(0, async (_, _, token) =>
+        {
+            entered.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            return new PrefillResult { Success = true };
+        });
+        var status = Assert.IsType<StatusData>((await Send(commands, "status")).Data);
+        Assert.Contains("changeConcurrency", status.Features);
+        Assert.Contains("addressProbe", status.Features);
+        Assert.True((await Send(commands, Start("one", status.DaemonInstanceId!, "a"))).Success);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var changed = await Send(commands, ChangeConcurrency("one", status.DaemonInstanceId!, "2"));
+        Assert.True(changed.Success, changed.Error);
+        Assert.Equal("one", Assert.IsType<RunSnapshot>(changed.Data).OperationId);
+        var budget = (RequestBudget)typeof(SocketCommandInterface)
+            .GetField("_budget", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(commands)!;
+        Assert.Equal(2, budget.LimitFor("one"));
+
+        var unknown = await Send(commands, ChangeConcurrency("missing", status.DaemonInstanceId!, "2"));
+        Assert.False(unknown.Success);
+        Assert.Equal("operation-not-found", unknown.ErrorCode);
+        Assert.Equal("instance-changed", (await Send(commands, ChangeConcurrency("one", "old-instance", "2"))).Error);
+        Assert.False((await Send(commands, ChangeConcurrency("one", status.DaemonInstanceId!, "0"))).Success);
+        Assert.Equal(2, budget.LimitFor("one"));
+
+        Assert.True((await Send(commands, new CommandRequest
+        {
+            Id = "cancel",
+            Type = "cancel-prefill",
+            Parameters = new() { ["operationId"] = "one", ["daemonInstanceId"] = status.DaemonInstanceId! }
+        })).Success);
+    }
+
+    [Fact]
+    public async Task ARunLogsOneStartRequestWarningAndGoesOnWhenNoCacheAnswers()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var originalOut = Console.Out;
+        using var output = new StringWriter();
+        Console.SetOut(output);
+        try
+        {
+            using var commands = new SocketCommandInterface(0, (_, _, _) =>
+            {
+                entered.TrySetResult();
+                return Task.FromResult(new PrefillResult { Success = true });
+            });
+            var status = Assert.IsType<StatusData>((await Send(commands, "status")).Data);
+            Assert.True((await Send(commands, Start("probe-run", status.DaemonInstanceId!, "a"))).Success);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            var warnings = output.ToString().Split('\n')
+                .Count(line => line.Contains("start request for run probe-run;", StringComparison.Ordinal));
+            Assert.Equal(1, warnings);
+        }
+        finally { Console.SetOut(originalOut); }
+    }
+
+    [Fact]
     public async Task ProtocolAdmissionReplayRecoveryAndLegacyExclusionUseTheRealCommandHandler()
     {
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -220,6 +298,13 @@ public sealed class PrefillRunTests
             ["daemonInstanceId"] = instance,
             ["appIds"] = JsonSerializer.Serialize(new[] { app })
         }
+    };
+
+    private static CommandRequest ChangeConcurrency(string id, string instance, string limit) => new()
+    {
+        Id = Guid.NewGuid().ToString(),
+        Type = "change-concurrency",
+        Parameters = new() { ["operationId"] = id, ["daemonInstanceId"] = instance, ["maxConcurrency"] = limit }
     };
 
     private static Task<CommandResponse> Send(SocketCommandInterface commands, string type)

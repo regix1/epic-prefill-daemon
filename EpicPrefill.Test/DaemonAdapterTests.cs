@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using LancachePrefill.Common;
 using EpicPrefill.Api;
@@ -13,6 +14,18 @@ namespace EpicPrefill.Test;
 public sealed class DaemonAdapterTests
 {
     private const string SocketSecretVariable = "PREFILL_SOCKET_SECRET";
+
+    // Every run sends a start request to the LANCache first. The resolver keeps its first answer for the whole
+    // process, so the address must be in place before any test starts a run, and an IP literal skips DNS. Nothing
+    // listens on port 80 in the test container, so the request fails at once, logs a warning and the run goes on.
+    [ModuleInitializer]
+    internal static void UseLoopbackCache()
+    {
+        if (Environment.GetEnvironmentVariable("LANCACHE_IP") == null)
+        {
+            Environment.SetEnvironmentVariable("LANCACHE_IP", "127.0.0.1");
+        }
+    }
 
     [Fact]
     public async Task SocketReconnectRecoversAcceptedRunsAndCancelsOnlyTheRequestedOperation()

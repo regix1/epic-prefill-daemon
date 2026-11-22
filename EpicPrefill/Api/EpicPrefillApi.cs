@@ -201,7 +201,8 @@ public sealed class EpicPrefillApi : IDisposable
     /// Gets status of selected apps including names and download sizes.
     /// Downloads manifests to calculate actual sizes (may take a moment for many apps).
     /// </summary>
-    public async Task<SelectedAppsStatus> GetSelectedAppsStatusAsync(List<string>? operatingSystems = null, CancellationToken cancellationToken = default)
+    public async Task<SelectedAppsStatus> GetSelectedAppsStatusAsync(List<string>? operatingSystems,
+        IReadOnlyList<CachedAppInput>? cachedApps, CancellationToken cancellationToken = default)
     {
         ThrowIfNotInitialized();
         ThrowIfDisposed();
@@ -235,10 +236,13 @@ public sealed class EpicPrefillApi : IDisposable
                     continue;
                 }
 
-                var isUpToDate = _epicManager.IsAppUpToDate(game);
+                // A manager request carries the list the run decides from, empty included; only a request from
+                // an older manager has no list, and then the container's own markers decide, as before.
+                var isUpToDate = CachedAppInput.IsUpToDateForStatus(cachedApps, appId, game.BuildVersion,
+                    _epicManager.IsAppUpToDate(game) == true);
                 long downloadSize = 0;
 
-                if (isUpToDate != true)
+                if (!isUpToDate)
                 {
                     try
                     {
@@ -260,7 +264,7 @@ public sealed class EpicPrefillApi : IDisposable
                     AppId = appId,
                     Name = game.Title,
                     DownloadSize = downloadSize,
-                    IsUpToDate = isUpToDate == true
+                    IsUpToDate = isUpToDate
                 });
             }
 

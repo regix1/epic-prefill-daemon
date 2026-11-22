@@ -43,7 +43,7 @@ public sealed class SocketCommandInterface : IDisposable
     // anyway. Logout must never hang on a stuck login.
     private static readonly TimeSpan LogoutLoginTaskTimeout = TimeSpan.FromSeconds(8);
     private static readonly string[] Presets = { "all", "recent", "top" };
-    private static readonly IReadOnlyList<string> StatusFeatures = PrefillProtocol.Features.Concat(["cacheStatusV2"]).ToArray();
+    private static readonly IReadOnlyList<string> StatusFeatures = PrefillProtocol.Features.Concat(["cacheStatusV2", "addressProbe"]).ToArray();
 
     private static readonly HashSet<string> PreLoginCommands = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -52,6 +52,7 @@ public sealed class SocketCommandInterface : IDisposable
         "status",
         "get-operation",
         "cancel-prefill",
+        "change-concurrency",
         "shutdown",
         "cancel-login",
         "provide-credential",
@@ -161,6 +162,7 @@ public sealed class SocketCommandInterface : IDisposable
                 "logout" => await HandleLogoutAsync(request, cancellationToken),
                 "cancel-login" => await HandleCancelLoginAsync(request),
                 "cancel-prefill" => await HandleCancelPrefillAsync(request, cancellationToken),
+                "change-concurrency" => await HandleChangeConcurrencyAsync(request, cancellationToken),
                 "provide-credential" => HandleProvideCredential(request),
                 "status" => HandleStatus(request),
                 "get-operation" => HandleGetOperation(request),
@@ -203,7 +205,7 @@ public sealed class SocketCommandInterface : IDisposable
     private static DaemonCommandLane SelectCommandLane(CommandRequest request)
         => request.Type.ToLowerInvariant() switch
         {
-            "cancel-login" or "cancel-prefill" or "status" or "shutdown" or "get-operation"
+            "cancel-login" or "cancel-prefill" or "change-concurrency" or "status" or "shutdown" or "get-operation"
                 => DaemonCommandLane.Control,
             "get-owned-games" or "get-cdn-info" or "get-selected-apps" or
             "get-selected-apps-status" or "get-cache-info" or "check-cache-status"
@@ -633,6 +635,25 @@ public sealed class SocketCommandInterface : IDisposable
         });
     }
 
+    private Task<CommandResponse> HandleChangeConcurrencyAsync(
+        CommandRequest request,
+        CancellationToken cancellationToken)
+    {
+        var operationId = request.Parameters?.GetValueOrDefault("operationId")
+            ?? throw new ArgumentException("operationId is required.");
+        _protocol.ValidateInstance(request.Parameters.GetValueOrDefault("daemonInstanceId") ?? "");
+        var limit = PrefillProtocol.ParseRequestLimit(request.Parameters.GetValueOrDefault("maxConcurrency"));
+        var snapshot = _prefillOperation.ChangeConcurrency(operationId, _protocol.DaemonInstanceId, limit, _budget);
+        return Task.FromResult(new CommandResponse
+        {
+            Id = request.Id,
+            Success = snapshot != null,
+            Data = snapshot,
+            Error = snapshot == null ? "operation-not-found" : null,
+            ErrorCode = snapshot == null ? "operation-not-found" : null
+        });
+    }
+
     private CommandResponse HandleProvideCredential(CommandRequest request)
     {
         var response = ReadCredential(request);
@@ -759,10 +780,7 @@ public sealed class SocketCommandInterface : IDisposable
                 ?? throw new ArgumentException("appIds must be an array");
             ids = ids.Select(id => id.ToUpperInvariant()).ToList();
         }
-        var cachedApps = parameters.TryGetValue("cachedApps", out var cachedJson)
-            ? JsonSerializer.Deserialize(cachedJson, DaemonSerializationContext.Default.ListCachedAppInput)
-                ?? throw new ArgumentException("cachedApps must be an array")
-            : [];
+        var cachedApps = ParseCachedApps(parameters) ?? [];
         var maximum = parameters.TryGetValue("maxConcurrency", out var rawMaximum)
             ? int.Parse(rawMaximum, System.Globalization.CultureInfo.InvariantCulture) : _protocol.MaxConcurrentRequests;
         int? topCount = parameters.TryGetValue("topCount", out var rawCount)
@@ -778,6 +796,13 @@ public sealed class SocketCommandInterface : IDisposable
             Force = bool.TryParse(parameters.GetValueOrDefault("force"), out var force) && force
         });
     }
+
+    // Null only when the request has no cachedApps key, which only an older manager sends.
+    private static List<CachedAppInput>? ParseCachedApps(Dictionary<string, string>? parameters)
+        => parameters != null && parameters.TryGetValue("cachedApps", out var cachedJson)
+            ? JsonSerializer.Deserialize(cachedJson, DaemonSerializationContext.Default.ListCachedAppInput)
+                ?? throw new ArgumentException("cachedApps must be an array")
+            : null;
 
     private static string? ToUtcIso(in DateTime? value)
     {
@@ -890,7 +915,8 @@ public sealed class SocketCommandInterface : IDisposable
             operatingSystems = osParam.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
         }
 
-        var status = await _api!.GetSelectedAppsStatusAsync(operatingSystems, cancellationToken);
+        var status = await _api!.GetSelectedAppsStatusAsync(operatingSystems, ParseCachedApps(request.Parameters),
+            cancellationToken);
 
         return new CommandResponse
         {
@@ -925,6 +951,10 @@ public sealed class SocketCommandInterface : IDisposable
                 _runs.TryAdd(request.Id, run);
                 try
                 {
+                    // The manager records the address the cache logs for this request as the run's prefill
+                    // address, which holds in every network setup without the manager knowing which one.
+                    await LancacheIpResolver.SendRunProbeAsync(new ApiConsoleAdapter(_authProvider, run),
+                        AppConfig.EpicTriggerDomain, request.Id, runToken);
                     var execute = _execute ?? api.PrefillAsync;
                     var result = await execute(new PrefillOptions
                     {

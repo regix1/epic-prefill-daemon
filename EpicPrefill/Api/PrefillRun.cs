@@ -29,9 +29,12 @@ public sealed class PrefillRun : IPrefillProgress
     public RunOptions Options { get; }
     public RunProgress Progress { get; }
 
+    // The process-wide request ceiling; this run's own limit lives in the budget and can change while it runs.
+    internal int MaxConcurrentRequests => _budget.MaxConcurrentRequests;
+
+    // A blank version is unknown, never proof the app is current.
     public bool IsCached(string appId, string revision)
-        => Options.CachedApps.Any(app => string.Equals(app.AppId, appId, StringComparison.OrdinalIgnoreCase)
-            && StringComparer.Ordinal.Equals(app.Revision, revision));
+        => CachedAppInput.IsCached(Options.CachedApps, appId, revision);
 
     public async Task ExecuteAsync(Func<CancellationToken, Task> execute, CancellationToken cancellationToken)
     {

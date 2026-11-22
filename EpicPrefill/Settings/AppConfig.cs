@@ -33,6 +33,12 @@ namespace EpicPrefill.Settings
         //TODO comment
         public static int MaxConcurrentRequests => 30;
 
+        /// <summary>
+        /// The Epic download host a LANCache serves.  A run's start request is sent with this host,
+        /// so the cache logs it under the Epic service like the run's downloads.
+        /// </summary>
+        public static string EpicTriggerDomain => "epicgames-download1.akamaized.net";
+
         //TODO comment
         private static bool _verboseLogs;
         public static bool VerboseLogs

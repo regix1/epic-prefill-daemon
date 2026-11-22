@@ -21,7 +21,7 @@ public sealed class CancelLoginCleanupTests
         var handle = typeof(SocketCommandInterface).GetMethod("HandleCommandAsync", flags)!;
 
         using var firstCts = new CancellationTokenSource();
-        var first = auth.GetRefreshTokenAsync(firstCts.Token);
+        var first = auth.GetAuthorizationCodeAsync("https://example.invalid/authorize", firstCts.Token);
         using var firstReady = new CancellationTokenSource(TimeSpan.FromSeconds(2));
         while (auth.CurrentChallengeId == null)
         {
@@ -46,7 +46,7 @@ public sealed class CancelLoginCleanupTests
         Assert.Null(auth.CurrentChallengeId);
 
         using var nextCts = new CancellationTokenSource();
-        var next = auth.GetRefreshTokenAsync(nextCts.Token);
+        var next = auth.GetAuthorizationCodeAsync("https://example.invalid/authorize", nextCts.Token);
         using var nextReady = new CancellationTokenSource(TimeSpan.FromSeconds(2));
         while (auth.CurrentChallengeId == null)
         {

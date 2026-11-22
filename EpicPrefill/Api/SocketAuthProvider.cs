@@ -57,13 +57,6 @@ public sealed class SocketAuthProvider : IEpicAuthProvider, IDisposable
         => ExchangeCredentialAsync("authorization-url", authUrl, cancellationToken);
 
     /// <summary>
-    /// Headless login support: requests an encrypted refresh token from the client over the SAME secure
-    /// credential channel used by interactive login (provide-credential), and returns the decrypted refresh token.
-    /// </summary>
-    public Task<string> GetRefreshTokenAsync(CancellationToken cancellationToken = default)
-        => ExchangeCredentialAsync("refresh-token", authUrl: null, cancellationToken);
-
-    /// <summary>
     /// Shared secure-exchange routine: broadcasts a credential challenge of the given type, then waits for the
     /// client to return the encrypted credential (via provide-credential) and decrypts it.
     /// </summary>
