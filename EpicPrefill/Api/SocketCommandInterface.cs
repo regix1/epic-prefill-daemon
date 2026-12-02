@@ -15,7 +15,7 @@ public sealed class SocketCommandInterface : IDisposable
     private readonly SocketAuthProvider _authProvider;
     private readonly SocketProgress _progress;
     private readonly CancellationTokenSource _cts = new();
-    private readonly PrefillProtocol _protocol = PrefillProtocol.FromEnvironment(AppConfig.MaxConcurrentRequests);
+    private readonly PrefillProtocol _protocol = PrefillProtocol.FromEnvironment(128);
     private readonly OwnedOperationCoordinator _prefillOperation;
     private readonly RequestBudget _budget;
     private readonly ItemClaims _claims = new();
@@ -31,6 +31,12 @@ public sealed class SocketCommandInterface : IDisposable
     private bool _isLoggingIn;
     private bool _disposed;
     private int _authLost;
+
+    // Commands that read or write files under AppConfig.TempDir (manifests, the app metadata cache) raise
+    // _tempDirWork under _tempDirLock before they start.  clear-cache takes the lock without waiting and holds it
+    // across its check and its delete, so it never deletes under such a command, and one started mid-delete waits.
+    private readonly SemaphoreSlim _tempDirLock = new(1, 1);
+    private int _tempDirWork;
 
     // Bumped by logout (and cancel-login) so a login task that is still unwinding (or already
     // orphaned by a cancellation that never got observed) can tell it has been superseded and must
@@ -197,6 +203,7 @@ public sealed class SocketCommandInterface : IDisposable
                 Id = request.Id,
                 Success = false,
                 Error = ex.Message,
+                ErrorCode = ex.Message is "instance-changed" or "ambiguous-operation" ? ex.Message : null,
                 CompletedAt = DateTime.UtcNow
             };
         }
@@ -217,7 +224,7 @@ public sealed class SocketCommandInterface : IDisposable
     {
         if (_prefillOperation.IsRunning && !_isLoggedIn)
         {
-            return Task.FromResult(new CommandResponse { Id = request.Id, Success = false, Error = "Account work is still draining" });
+            return Task.FromResult(new CommandResponse { Id = request.Id, Success = false, Error = "Account work is still draining", ErrorCode = "prefill-active" });
         }
         if (_isLoggedIn)
         {
@@ -327,12 +334,12 @@ public sealed class SocketCommandInterface : IDisposable
     {
         if (_isLoggedIn)
         {
-            return new CommandResponse { Id = request.Id, Success = false, Error = "Already logged in" };
+            return new CommandResponse { Id = request.Id, Success = false, Error = "Already logged in", ErrorCode = "already-logged-in" };
         }
 
         if (_isLoggingIn)
         {
-            return new CommandResponse { Id = request.Id, Success = false, Error = "Login already in progress" };
+            return new CommandResponse { Id = request.Id, Success = false, Error = "Login already in progress", ErrorCode = "login-in-progress" };
         }
 
         return new CommandResponse
@@ -352,7 +359,7 @@ public sealed class SocketCommandInterface : IDisposable
     {
         if (_prefillOperation.IsRunning && !_isLoggedIn)
         {
-            return new CommandResponse { Id = request.Id, Success = false, Error = "Account work is still draining" };
+            return new CommandResponse { Id = request.Id, Success = false, Error = "Account work is still draining", ErrorCode = "prefill-active" };
         }
         if (_isLoggedIn)
         {
@@ -766,7 +773,7 @@ public sealed class SocketCommandInterface : IDisposable
         };
     }
 
-    private RunOptions CaptureOptions(Dictionary<string, string> parameters)
+    private RunOptions CaptureOptions(Dictionary<string, string> parameters, int maxConcurrency)
     {
         var presets = Presets.Where(key => bool.TryParse(parameters.GetValueOrDefault(key), out var enabled) && enabled).ToArray();
         if (presets.Length > 1) { throw new ArgumentException("Conflicting selection presets"); }
@@ -781,8 +788,6 @@ public sealed class SocketCommandInterface : IDisposable
             ids = ids.Select(id => id.ToUpperInvariant()).ToList();
         }
         var cachedApps = ParseCachedApps(parameters) ?? [];
-        var maximum = parameters.TryGetValue("maxConcurrency", out var rawMaximum)
-            ? int.Parse(rawMaximum, System.Globalization.CultureInfo.InvariantCulture) : _protocol.MaxConcurrentRequests;
         int? topCount = parameters.TryGetValue("topCount", out var rawCount)
             ? int.Parse(rawCount, System.Globalization.CultureInfo.InvariantCulture) : null;
         if (topCount <= 0) { throw new ArgumentException("topCount must be positive"); }
@@ -790,7 +795,7 @@ public sealed class SocketCommandInterface : IDisposable
         {
             AppIds = ids,
             Selection = selection,
-            MaxConcurrency = maximum,
+            MaxConcurrency = maxConcurrency,
             TopCount = topCount,
             CachedApps = cachedApps,
             Force = bool.TryParse(parameters.GetValueOrDefault("force"), out var force) && force
@@ -817,7 +822,7 @@ public sealed class SocketCommandInterface : IDisposable
     private async Task<CommandResponse> HandleGetOwnedGamesAsync(CommandRequest request, CancellationToken cancellationToken)
     {
         EnsureLoggedIn();
-        var games = await _api!.GetOwnedGamesAsync(cancellationToken);
+        var games = await WithTempDirAsync(() => _api!.GetOwnedGamesAsync(cancellationToken), cancellationToken);
 
         return new CommandResponse
         {
@@ -839,7 +844,7 @@ public sealed class SocketCommandInterface : IDisposable
             appIds = JsonSerializer.Deserialize(appIdsJson, DaemonSerializationContext.Default.ListString);
         }
 
-        var result = await _api!.GetCdnInfoAsync(appIds, cancellationToken);
+        var result = await WithTempDirAsync(() => _api!.GetCdnInfoAsync(appIds, cancellationToken), cancellationToken);
         return new CommandResponse
         {
             Id = request.Id,
@@ -915,8 +920,8 @@ public sealed class SocketCommandInterface : IDisposable
             operatingSystems = osParam.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
         }
 
-        var status = await _api!.GetSelectedAppsStatusAsync(operatingSystems, ParseCachedApps(request.Parameters),
-            cancellationToken);
+        var status = await WithTempDirAsync(() => _api!.GetSelectedAppsStatusAsync(operatingSystems,
+            ParseCachedApps(request.Parameters), cancellationToken), cancellationToken);
 
         return new CommandResponse
         {
@@ -941,7 +946,16 @@ public sealed class SocketCommandInterface : IDisposable
             throw new ArgumentException("Invalid operationId");
         }
         _protocol.ValidateInstance(request.Parameters.GetValueOrDefault("daemonInstanceId") ?? "");
-        var captured = CaptureOptions(request.Parameters);
+        var maximum = _protocol.MaxConcurrentRequests;
+        if (request.Parameters.TryGetValue("maxConcurrency", out var rawMaximum))
+        {
+            try { maximum = PrefillProtocol.ParseRequestLimit(rawMaximum); }
+            catch (ArgumentException ex)
+            {
+                return new CommandResponse { Id = request.Id, Success = false, Error = ex.Message, ErrorCode = "invalid-concurrency", CompletedAt = DateTime.UtcNow };
+            }
+        }
+        var captured = CaptureOptions(request.Parameters, maximum);
         var run = new PrefillRun(request.Id, _protocol, captured, _budget, _claims, _progress,
             (snapshot, token) => _socketServer.BroadcastProgressAsync(new ProgressEvent(PrefillRun.ToUpdate(snapshot)), token));
         var api = _api!;
@@ -998,20 +1012,52 @@ public sealed class SocketCommandInterface : IDisposable
 
     private CommandResponse HandleClearCache(CommandRequest request)
     {
+        // Checked before the lock: a prefill writes manifests under the same folder without raising the count, and
+        // shares this command's serialized lane, so none can start while the clear below runs.
         if (_prefillOperation.IsRunning)
         {
-            return new CommandResponse { Id = request.Id, Success = false, Error = "A prefill is already in progress" };
+            return new CommandResponse { Id = request.Id, Success = false, Error = "A prefill is already in progress", ErrorCode = "prefill-active" };
         }
-        var result = EpicPrefillApi.ClearCache();
-
-        return new CommandResponse
+        var locked = _tempDirLock.Wait(0);
+        try
         {
-            Id = request.Id,
-            Success = result.Success,
-            Data = result,
-            Message = result.Message,
-            CompletedAt = DateTime.UtcNow
-        };
+            if (!locked || Volatile.Read(ref _tempDirWork) > 0)
+            {
+                return new CommandResponse { Id = request.Id, Success = false, Error = "App details or manifests are in use; try clearing the cache again when they finish.", ErrorCode = "cache-in-use" };
+            }
+            var result = EpicPrefillApi.ClearCache();
+
+            return new CommandResponse
+            {
+                Id = request.Id,
+                Success = result.Success,
+                ErrorCode = result.Success ? null : "clear-failed",
+                Data = result,
+                Message = result.Message,
+                CompletedAt = DateTime.UtcNow
+            };
+        }
+        finally
+        {
+            if (locked) { _tempDirLock.Release(); }
+        }
+    }
+
+    // Raises the count clear-cache checks for the length of the work.  A command that arrives during a delete waits
+    // here for the delete to finish.
+    private async Task<T> WithTempDirAsync<T>(Func<Task<T>> work, CancellationToken cancellationToken)
+    {
+        await _tempDirLock.WaitAsync(cancellationToken);
+        Interlocked.Increment(ref _tempDirWork);
+        _tempDirLock.Release();
+        try
+        {
+            return await work();
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _tempDirWork);
+        }
     }
 
     private CommandResponse HandleGetCacheInfo(CommandRequest request)
@@ -1088,9 +1134,9 @@ public sealed class SocketCommandInterface : IDisposable
             };
         }
 
-        var status = _checkCacheStatus is not null
-            ? await _checkCacheStatus(cachedApps, cancellationToken, expiresAtUtc, cacheStatusVersion)
-            : await _api!.CheckCacheStatusAsync(cachedApps, cancellationToken, expiresAtUtc, cacheStatusVersion);
+        var status = await WithTempDirAsync(() => _checkCacheStatus is not null
+            ? _checkCacheStatus(cachedApps, cancellationToken, expiresAtUtc, cacheStatusVersion)
+            : _api!.CheckCacheStatusAsync(cachedApps, cancellationToken, expiresAtUtc, cacheStatusVersion), cancellationToken);
 
         return new CommandResponse
         {
@@ -1204,6 +1250,7 @@ public sealed class SocketCommandInterface : IDisposable
         _api?.Dispose();
         _authProvider.Dispose();
         _socketServer.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        _tempDirLock.Dispose();
         _disposed = true;
 
         GC.SuppressFinalize(this);

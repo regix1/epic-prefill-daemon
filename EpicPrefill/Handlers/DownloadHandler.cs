@@ -10,17 +10,20 @@ namespace EpicPrefill.Handlers
         private const int MaxDownloadRetries = 1;
 
         /// <summary>
-        /// How many chunks may fail with nothing at all transferred before the rest of the queue is
-        /// abandoned.  Two full waves, so that a queue whose first wave fails and then recovers is still
+        /// How many chunks may fail in a row before the rest of the queue is abandoned.  Two full waves of the
+        /// run's current request limit, so that a queue whose first wave fails and then recovers is still
         /// downloaded; a single wave would give up on a download that was about to work.
         /// </summary>
-        private static int FailuresBeforeCacheIsDown => AppConfig.MaxConcurrentRequests * 2;
+        private static int FailuresBeforeCacheIsDown => (PrefillRun.Current?.LimitFor() ?? AppConfig.MaxConcurrentRequests) * 2;
 
         private readonly IAnsiConsole _ansiConsole;
         private readonly HttpClient _client;
         private readonly IPrefillProgress _progress;
         private long _bytesTransferred;
         public long BytesTransferred => Interlocked.Read(ref _bytesTransferred);
+        // Set by the first chunk of a download that arrives, in any pass, so a retry pass that gets nothing is not
+        // reported as a cache that never served.
+        private volatile bool _anyRequestSucceeded;
         // A run's pool is sized to the process ceiling so a raised limit has workers to use; the run's
         // request budget still decides how many requests are in flight.
         private int MaxConcurrentRequests => PrefillRun.Current?.MaxConcurrentRequests ?? AppConfig.MaxConcurrentRequests;
@@ -62,9 +65,15 @@ namespace EpicPrefill.Handlers
         /// false will be returned
         /// </summary>
         /// <returns>True if all downloads succeeded.  False if downloads failed 3 times.</returns>
-        public async Task<bool> DownloadQueuedChunksAsync(List<QueuedRequest> queuedRequests, ManifestUrl manifestUrl, string? appId = null, string? appName = null, CancellationToken cancellationToken = default)
+        [System.Diagnostics.CodeAnalysis.SuppressMessage(
+            "Design",
+            "CA1068:CancellationToken parameters must come last",
+            Justification = "The force flag follows the existing cancellation token so no existing call changes.")]
+        public async Task<bool> DownloadQueuedChunksAsync(List<QueuedRequest> queuedRequests, ManifestUrl manifestUrl, string? appId = null, string? appName = null, CancellationToken cancellationToken = default,
+                                                          bool forceRecache = false)
         {
             Interlocked.Exchange(ref _bytesTransferred, 0);
+            _anyRequestSucceeded = false;
             if (AppConfig.SkipDownloads)
             {
                 return true;
@@ -81,16 +90,18 @@ namespace EpicPrefill.Handlers
             {
                 //TODO should probably implement cycling through available CDNs when one fails
                 // Run the initial download
-                failedRequests = await AttemptDownloadAsync(ctx, "Downloading..", queuedRequests, new Uri(manifestUrl.ManifestDownloadUrl), appId: appId, appName: appName, cancellationToken: cancellationToken);
+                failedRequests = await AttemptDownloadAsync(ctx, "Downloading..", queuedRequests, new Uri(manifestUrl.ManifestDownloadUrl), forceRecache: forceRecache, appId: appId, appName: appName, cancellationToken: cancellationToken);
 
-                // Handle any failed requests
+                // Handle any failed requests.  A retry goes through the cache like the first pass: the cache fetches and
+                // stores a chunk that failed on a miss, and answers one it already holds as a hit, so only a Force run
+                // asks it to fetch again.
                 while (failedRequests.Any() && retryCount < MaxDownloadRetries)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     retryCount++;
                     await Task.Delay(2000 * retryCount, cancellationToken);
                     var upstreamCdn = new Uri(manifestUrl.ManifestDownloadUrl);
-                    failedRequests = await AttemptDownloadAsync(ctx, $"Retrying  {retryCount}..", failedRequests.ToList(), upstreamCdn, forceRecache: true, appId: appId, appName: appName, cancellationToken: cancellationToken);
+                    failedRequests = await AttemptDownloadAsync(ctx, $"Retrying  {retryCount}..", failedRequests.ToList(), upstreamCdn, forceRecache: forceRecache, appId: appId, appName: appName, cancellationToken: cancellationToken);
                 }
             });
 
@@ -117,10 +128,10 @@ namespace EpicPrefill.Handlers
             var progressTask = ctx.AddTask(taskTitle, new ProgressTaskSettings { MaxValue = requestTotalSize });
 
             var failedRequests = new ConcurrentBag<QueuedRequest>();
-            // Counted separately from bytesDownloaded, which is incremented for failed chunks too because it
-            // drives the progress bar, and from failedRequests, whose Count walks the whole bag.
-            var succeededCount = 0;
-            var failedCount = 0;
+            // Two full waves failing in a row, with nothing arriving between them, is a cache that is not serving,
+            // before or after its first success.  "In a row" is in the order requests finish.
+            var consecutiveFailures = 0;
+            // Holds 0 while the cache serves, and the failure count that tripped the check once it does not.
             var cacheIsDown = 0;
             long bytesDownloaded = 0;
             var startTime = DateTime.UtcNow;
@@ -138,6 +149,9 @@ namespace EpicPrefill.Handlers
                     return;
                 }
 
+                // Set once this request holds a permit; a request that fails before then cannot trip the check.
+                var failuresBeforeCacheIsDown = int.MaxValue;
+                IDisposable? permit = null;
                 try
                 {
                     var url = Path.Join($"http://{_lancacheAddress}", chunk.DownloadUrl);
@@ -153,7 +167,7 @@ namespace EpicPrefill.Handlers
                     // outside HttpClient.Timeout.  The clock is restarted after each read, so a slow but
                     // living connection is left alone and only one that stops sending entirely is cut off.
                     using var stallCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    using var permit = PrefillRun.Current == null ? null : await PrefillRun.Current.AcquireAsync(ct);
+                    permit = PrefillRun.Current == null ? null : await PrefillRun.Current.AcquireAsync(ct);
 
                     // The pool is wider than the run's limit, so a worker can wait out both waves for its permit.
                     if (Volatile.Read(ref cacheIsDown) != 0)
@@ -161,6 +175,10 @@ namespace EpicPrefill.Handlers
                         failedRequests.Add(chunk);
                         return;
                     }
+
+                    // Read while this request's permit keeps the run's queue in the budget, so a limit changed
+                    // mid-run moves the threshold with it.
+                    failuresBeforeCacheIsDown = FailuresBeforeCacheIsDown;
 
                     using var response = await _client.SendAsync(requestMessage, HttpCompletionOption.ResponseHeadersRead, stallCts.Token);
                     using Stream responseStream = await response.Content.ReadAsStreamAsync(stallCts.Token);
@@ -191,7 +209,8 @@ namespace EpicPrefill.Handlers
                             "The cache or its upstream CDN may be unreachable.");
                     }
 
-                    Interlocked.Increment(ref succeededCount);
+                    _anyRequestSucceeded = true;
+                    Volatile.Write(ref consecutiveFailures, 0);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
@@ -201,11 +220,17 @@ namespace EpicPrefill.Handlers
                 catch (Exception e)
                 {
                     failedRequests.Add(chunk);
-                    Interlocked.Increment(ref failedCount);
+                    if (Interlocked.Increment(ref consecutiveFailures) >= failuresBeforeCacheIsDown)
+                    {
+                        Interlocked.CompareExchange(ref cacheIsDown, failuresBeforeCacheIsDown, 0);
+                    }
                     FileLogger.LogExceptionNoStackTrace($"Request {chunk.DownloadUrl}", e);
                 }
                 finally
                 {
+                    // Returned after the failure is counted, so the request that takes this permit next sees the
+                    // cache judged down instead of being sent.
+                    permit?.Dispose();
                     _progress.OnDownloadProgress(new DownloadProgressInfo
                     {
                         AppId = progressAppId,
@@ -214,14 +239,6 @@ namespace EpicPrefill.Handlers
                         BytesDownloaded = BytesTransferred,
                         Elapsed = DateTime.UtcNow - startTime
                     });
-                }
-
-                // A source that has handed back nothing at all after this many failures is not going to
-                // start working further down the queue, and walking the rest of it costs one timeout per
-                // wave.  Any single success means the source works and turns this off for good.
-                if (Volatile.Read(ref succeededCount) == 0 && Volatile.Read(ref failedCount) >= FailuresBeforeCacheIsDown)
-                {
-                    Volatile.Write(ref cacheIsDown, 1);
                 }
 
                 progressTask.Increment(chunk.DownloadSizeBytes);
@@ -253,11 +270,14 @@ namespace EpicPrefill.Handlers
             });
 
             // Thrown out here rather than from inside the loop body: the body's own catch would swallow it,
-            // and concurrent throws arrive wrapped in an AggregateException with the message buried.
-            if (Volatile.Read(ref cacheIsDown) != 0)
+            // and concurrent throws arrive wrapped in an AggregateException with the message buried.  Only a download
+            // in which nothing arrived, in this pass or an earlier one, throws.  After a success, or after any byte of a
+            // chunk that then stalled, the cache did serve, so the failed and abandoned requests go back to the caller,
+            // which retries them or fails the app.
+            if (Volatile.Read(ref cacheIsDown) != 0 && !_anyRequestSucceeded && BytesTransferred == 0)
             {
                 throw new TimeoutException(
-                    $"Gave up downloading from {_lancacheAddress}.  The first {FailuresBeforeCacheIsDown} requests for {upstreamCdn.Host} all failed and not one byte arrived, " +
+                    $"Gave up downloading from {_lancacheAddress}.  The first {Volatile.Read(ref cacheIsDown)} requests for {upstreamCdn.Host} all failed and not one byte arrived, " +
                     "so the rest of the queue was abandoned rather than waiting on every remaining chunk.  " +
                     "Check that the cache is running and that it can reach the internet.");
             }

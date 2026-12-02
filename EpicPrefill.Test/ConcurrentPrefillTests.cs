@@ -139,7 +139,7 @@ public sealed class ConcurrentPrefillTests
             => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(new byte[8]) });
     }
 
-    private sealed class BodyStream : Stream
+    internal sealed class BodyStream : Stream
     {
         private int _reads;
         public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);

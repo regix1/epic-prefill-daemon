@@ -1,5 +1,4 @@
 using System.Net;
-using Spectre.Console;
 using EpicPrefill.Handlers;
 using EpicPrefill.Models;
 using EpicPrefill.Models.ApiResponses;
@@ -16,7 +15,7 @@ public sealed class DownloadAbandonsDeadCacheTests
     public async Task DownloadQueuedChunksAsync_CacheReturnsNothing_AbandonsQueue()
     {
         using var handler = new StubCacheHandler(failFirst: int.MaxValue);
-        var downloadHandler = new DownloadHandler(CreateConsole(), handler, CacheAddress);
+        var downloadHandler = new DownloadHandler(ConcurrentPrefillTests.CreateConsole(), handler, CacheAddress);
 
         var exception = await Assert.ThrowsAsync<TimeoutException>(
             () => downloadHandler.DownloadQueuedChunksAsync(CreateQueue(), CreateManifestUrl()));
@@ -34,7 +33,7 @@ public sealed class DownloadAbandonsDeadCacheTests
     public async Task DownloadQueuedChunksAsync_FirstWaveFailsThenRecovers_StillCompletes()
     {
         using var handler = new StubCacheHandler(failFirst: 30);
-        var downloadHandler = new DownloadHandler(CreateConsole(), handler, CacheAddress);
+        var downloadHandler = new DownloadHandler(ConcurrentPrefillTests.CreateConsole(), handler, CacheAddress);
 
         var succeeded = await downloadHandler.DownloadQueuedChunksAsync(CreateQueue(), CreateManifestUrl());
 
@@ -44,59 +43,50 @@ public sealed class DownloadAbandonsDeadCacheTests
             "Every chunk should have been attempted, plus a retry for the ones that failed.");
     }
 
-    /// <summary>
-    /// Spectre renders the progress bar from many threads at once, and a console backed by a plain
-    /// StringBuilder corrupts under that.  Nothing here asserts on console output, so the writes are
-    /// discarded through a synchronized writer instead.
-    /// </summary>
-    private static IAnsiConsole CreateConsole()
-    {
-        return AnsiConsole.Create(new AnsiConsoleSettings
-        {
-            Ansi = AnsiSupport.No,
-            ColorSystem = ColorSystemSupport.NoColors,
-            Interactive = InteractionSupport.No,
-            Out = new AnsiConsoleOutput(TextWriter.Synchronized(TextWriter.Null))
-        });
-    }
-
-    private static List<QueuedRequest> CreateQueue()
+    internal static List<QueuedRequest> CreateQueue()
     {
         return Enumerable.Range(0, QueueLength)
             .Select(i => new QueuedRequest { DownloadUrl = $"/chunks/{i}.chunk", DownloadSizeBytes = 4096 })
             .ToList();
     }
 
-    private static ManifestUrl CreateManifestUrl()
+    internal static ManifestUrl CreateManifestUrl()
     {
         return new ManifestUrl { ManifestDownloadUrl = $"http://{CdnHost}/Builds/test.manifest" };
     }
 
     /// <summary>
-    /// Stands in for the cache.  Fails the first <c>failFirst</c> requests and serves the rest.
+    /// Stands in for the cache.  Serves the first <c>servedBeforeFailing</c> requests, fails the next
+    /// <c>failFirst</c> and serves the rest.  With <c>body</c> given, a served request answers with the content it
+    /// returns.
     /// </summary>
-    private sealed class StubCacheHandler : HttpMessageHandler
+    internal sealed class StubCacheHandler : HttpMessageHandler
     {
         private readonly int _failFirst;
+        private readonly int _servedBeforeFailing;
+        private readonly Func<HttpContent>? _body;
         private int _attemptCount;
 
-        public StubCacheHandler(int failFirst)
+        public StubCacheHandler(int failFirst, int servedBeforeFailing = 0, Func<HttpContent>? body = null)
         {
             _failFirst = failFirst;
+            _servedBeforeFailing = servedBeforeFailing;
+            _body = body;
         }
 
         public int AttemptCount => Volatile.Read(ref _attemptCount);
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            if (Interlocked.Increment(ref _attemptCount) <= _failFirst)
+            var attempt = Interlocked.Increment(ref _attemptCount);
+            if (attempt > _servedBeforeFailing && attempt - _servedBeforeFailing <= _failFirst)
             {
                 throw new HttpRequestException("Connection refused");
             }
 
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
             {
-                Content = new ByteArrayContent(new byte[4096])
+                Content = _body?.Invoke() ?? new ByteArrayContent(new byte[4096])
             });
         }
     }

@@ -302,7 +302,7 @@
             _ansiConsole.LogMarkupVerbose($"Downloading {Magenta(totalBytes.ToDecimalString())} from {LightYellow(chunkDownloadQueue.Count)} chunks");
 
             // Finally run the queued downloads
-            var downloadSuccessful = await _downloadHandler.DownloadQueuedChunksAsync(chunkDownloadQueue, manifestDownloadUrl, appId: app.AppId, appName: app.Title, cancellationToken: cancellationToken);
+            var downloadSuccessful = await _downloadHandler.DownloadQueuedChunksAsync(chunkDownloadQueue, manifestDownloadUrl, appId: app.AppId, appName: app.Title, cancellationToken: cancellationToken, forceRecache: force || _downloadArgs.Force);
             _prefillSummaryResult.TotalBytesTransferred += ByteSize.FromBytes(_downloadHandler.BytesTransferred);
             cancellationToken.ThrowIfCancellationRequested();
             if (downloadSuccessful)

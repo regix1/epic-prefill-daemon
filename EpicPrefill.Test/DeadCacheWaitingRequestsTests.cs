@@ -3,7 +3,6 @@ using EpicPrefill.Api;
 using EpicPrefill.Handlers;
 using EpicPrefill.Models;
 using EpicPrefill.Models.ApiResponses;
-using EpicPrefill.Settings;
 using LancachePrefill.Common;
 
 namespace EpicPrefill.Test;
@@ -17,8 +16,9 @@ public sealed class DeadCacheWaitingRequestsTests
 
     /// <summary>
     /// A run whose request limit (1) is far below the process ceiling (128) meets a cache that refuses every
-    /// request. Once the run has judged the cache down, the requests already waiting for the run's permit must
-    /// not go out one after another, each costing its own timeout on a real dead cache.
+    /// request. Once the run has judged the cache down, no request waiting for the run's permit may go out, since
+    /// each costs its own timeout on a real dead cache. A failure is counted before its permit goes back, so the
+    /// request that takes the permit next already sees the verdict.
     /// </summary>
     [Fact]
     public async Task ARunBelowTheCeilingSendsNoWaitingRequestsOnceTheCacheIsJudgedDown()
@@ -33,10 +33,10 @@ public sealed class DeadCacheWaitingRequestsTests
             ct => downloadHandler.DownloadQueuedChunksAsync(CreateQueue(), CreateManifestUrl(), cancellationToken: ct),
             CancellationToken.None));
 
-        // DownloadHandler.cs:17 judges the cache down after twice the process request count of failures.
-        var failuresThatJudgeTheCacheDown = AppConfig.MaxConcurrentRequests * 2;
+        // The download judges the cache down after two waves of the run's request limit (1) fail in a row.
+        const int failuresThatJudgeTheCacheDown = 1 * 2;
         var sentAfterTheVerdict = cache.Refused - failuresThatJudgeTheCacheDown;
-        Assert.True(sentAfterTheVerdict <= 8,
+        Assert.True(sentAfterTheVerdict == 0,
             $"{sentAfterTheVerdict} requests went out one at a time after the run judged the cache down " +
             $"({cache.Refused} in all, the verdict came after {failuresThatJudgeTheCacheDown})");
     }

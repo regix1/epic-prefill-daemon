@@ -705,6 +705,9 @@ public sealed class EpicPrefillApi : IDisposable
         return (tempFiles.Count, tempFiles.Sum(e => e.Length));
     }
 
+    // A test replaces the delete to fail it: the folder is a fixed path, and the daemon runs as root.
+    internal static Action<string, bool> DeleteDirectory { get; set; } = Directory.Delete;
+
     public static ClearCacheResult ClearCache()
     {
         var stats = GetCacheStats();
@@ -717,7 +720,7 @@ public sealed class EpicPrefillApi : IDisposable
 
         try
         {
-            Directory.Delete(AppConfig.TempDir, true);
+            DeleteDirectory(AppConfig.TempDir, true);
             Directory.CreateDirectory(AppConfig.TempDir);
             var clearedSize = ByteSize.FromBytes(totalBytes);
             return new ClearCacheResult

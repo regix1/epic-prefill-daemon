@@ -31,6 +31,8 @@ public sealed class PrefillRun : IPrefillProgress
 
     // The process-wide request ceiling; this run's own limit lives in the budget and can change while it runs.
     internal int MaxConcurrentRequests => _budget.MaxConcurrentRequests;
+    // This run's current limit, which a concurrency change moves while the run downloads.
+    internal int LimitFor() => _budget.LimitFor(Progress.Snapshot.OperationId);
 
     // A blank version is unknown, never proof the app is current.
     public bool IsCached(string appId, string revision)
