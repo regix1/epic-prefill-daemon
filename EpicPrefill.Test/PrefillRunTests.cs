@@ -199,7 +199,9 @@ public sealed class PrefillRunTests
             Assert.Contains("cacheStatusV2", status.Features);
             var first = Start("one", status.DaemonInstanceId!, "a");
             var second = Start("two", status.DaemonInstanceId!, "b");
-            Assert.True((await Send(commands, first)).Success);
+            var firstReply = await Send(commands, first);
+            Assert.True(firstReply.Success);
+            Assert.Equal("running", Assert.IsType<PrefillStart>(firstReply.Data).State);
             Assert.True((await Send(commands, second)).Success);
             Assert.True((await Send(commands, first)).Success);
             var conflict = await Send(commands, Start("one", status.DaemonInstanceId!, "other"));

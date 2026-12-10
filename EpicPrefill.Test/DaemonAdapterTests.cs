@@ -439,6 +439,38 @@ public sealed class DaemonAdapterTests
         }
     }
 
+    [Fact]
+    public async Task SocketProgress_ErrorBroadcastsFailedState()
+    {
+        var originalSecret = Environment.GetEnvironmentVariable(SocketSecretVariable);
+        Environment.SetEnvironmentVariable(SocketSecretVariable, null);
+        var port = GetUnusedTcpPort();
+        await using var server = new SocketServer(port, bindAddress: IPAddress.Loopback)
+        {
+            OnCommand = (request, _) => Task.FromResult(new CommandResponse { Id = request.Id, Success = true })
+        };
+
+        try
+        {
+            await server.StartAsync();
+            using var client = new TcpClient();
+            await client.ConnectAsync(IPAddress.Loopback, port);
+            var stream = client.GetStream();
+            await WriteCommandAsync(stream, new CommandRequest { Id = "status-id", Type = "status" });
+            Assert.Equal("status-id", (await ReadResponseAsync(stream).WaitAsync(TimeSpan.FromSeconds(5))).Id);
+
+            new SocketCommandInterface.SocketProgress { SocketServer = server }.OnError("failure");
+
+            using var frame = await ReadJsonFrameAsync(stream).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal("progress", frame.RootElement.GetProperty("type").GetString());
+            Assert.Equal("failed", frame.RootElement.GetProperty("data").GetProperty("state").GetString());
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(SocketSecretVariable, originalSecret);
+        }
+    }
+
     private static int GetUnusedTcpPort()
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);

@@ -95,7 +95,7 @@ public sealed class CacheCommitTests
             Assert.Equal("canceled", run.Progress.Snapshot.State);
             Assert.Equal(1, run.Progress.Snapshot.CompletedApps);
             Assert.Equal(12, run.Progress.Snapshot.BytesTransferred);
-            Assert.Equal("success", Assert.Single(run.Progress.GetPage().Items).Result);
+            Assert.Equal("completed", Assert.Single(run.Progress.GetPage().Items).Result);
         }
         finally
         {
@@ -104,6 +104,34 @@ public sealed class CacheCommitTests
             if (cancel != null) { await cancel; }
             directory.Delete(true);
         }
+    }
+
+    [Fact]
+    public async Task CommittedItemPagesAsCompletedAndCountsInCompletedApps()
+    {
+        var directory = Directory.CreateTempSubdirectory("epic-marker-");
+        try
+        {
+            var path = Path.Combine(directory.FullName, "markers.json");
+            var handler = new AppInfoHandler(ConcurrentPrefillTests.CreateConsole(), path,
+                (source, target) => File.Move(source, target, true));
+            var app = new AppInfo { AppId = "target", BuildVersion = "2", Title = "Target" };
+            using var budget = new RequestBudget(1);
+            var run = new PrefillRun("commit-completed", new PrefillProtocol(1),
+                new RunOptions { AppIds = new[] { "TARGET" }, MaxConcurrency = 1 }, budget, new ItemClaims(), NullProgress.Instance);
+            await run.ExecuteAsync(_ =>
+            {
+                run.OnDownloadProgress(new DownloadProgressInfo { AppId = "target", BytesDownloaded = 12, TotalBytes = 12 });
+                Assert.True(handler.MarkDownloadAsSuccessful(app, run, 12));
+                return Task.CompletedTask;
+            }, CancellationToken.None);
+
+            Assert.Equal("completed", run.Progress.Snapshot.State);
+            Assert.Equal(1, run.Progress.Snapshot.CompletedApps);
+            Assert.Equal(12, run.Progress.Snapshot.BytesTransferred);
+            Assert.Equal("completed", Assert.Single(run.Progress.GetPage().Items).Result);
+        }
+        finally { directory.Delete(true); }
     }
 
     [Fact]
