@@ -701,7 +701,10 @@ public sealed class EpicPrefillApi : IDisposable
         if (!tempDir.Exists)
             return null;
 
-        var tempFiles = tempDir.EnumerateFiles("*.*", SearchOption.AllDirectories).ToList();
+        // The daemon's own log lives in this folder but is not cache.
+        List<FileInfo> tempFiles = tempDir.EnumerateFiles("*.*", SearchOption.AllDirectories)
+            .Where(file => file.FullName != FileLogger.LogFilePath)
+            .ToList();
         return (tempFiles.Count, tempFiles.Sum(e => e.Length));
     }
 
@@ -720,7 +723,15 @@ public sealed class EpicPrefillApi : IDisposable
 
         try
         {
-            DeleteDirectory(AppConfig.TempDir, true);
+            try
+            {
+                DeleteDirectory(AppConfig.TempDir, true);
+            }
+            // The log goes with the cache. A line logged during the delete writes the log back, and then only the folder
+            // itself cannot be removed; every cache file is already gone.
+            catch (IOException) when (Directory.EnumerateFileSystemEntries(AppConfig.TempDir).All(entry => entry == FileLogger.LogFilePath))
+            {
+            }
             Directory.CreateDirectory(AppConfig.TempDir);
             var clearedSize = ByteSize.FromBytes(totalBytes);
             return new ClearCacheResult
