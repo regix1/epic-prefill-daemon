@@ -35,6 +35,9 @@ public sealed class EpicPrefillApi : IDisposable
 
     public string? DisplayName => _epicManager?.DisplayName;
 
+    /// <summary>Marks the access token Epic refused as expired, so the next login refreshes it instead of reusing it.</summary>
+    public void ExpireToken() => _epicManager?.ExpireToken();
+
     /// <summary>
     /// Initializes the API and logs into Epic Games.
     /// </summary>
@@ -94,7 +97,8 @@ public sealed class EpicPrefillApi : IDisposable
             var result = apps.Select(a => new OwnedGame
             {
                 AppId = a.AppId,
-                Name = a.Title,
+                // The manager keeps the name it already has when this is empty, and would store an app id as the name.
+                Name = a.CatalogTitle ?? string.Empty,
                 KeyImages = a.KeyImages
             }).ToList();
 
@@ -137,6 +141,7 @@ public sealed class EpicPrefillApi : IDisposable
             }
 
             var results = new List<CdnInfo>();
+            int failedApps = 0;
             foreach (var app in allGames)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -147,7 +152,7 @@ public sealed class EpicPrefillApi : IDisposable
                     results.Add(new CdnInfo
                     {
                         AppId = app.AppId,
-                        Name = app.Title,
+                        Name = app.CatalogTitle ?? string.Empty,
                         CdnHost = manifestUrl.ManifestDownloadUri.Host,
                         ChunkBaseUrl = manifestUrl.ChunkBaseUrl
                     });
@@ -156,10 +161,15 @@ public sealed class EpicPrefillApi : IDisposable
                 {
                     throw;
                 }
+                catch (EpicLoginException)
+                {
+                    throw;
+                }
                 catch (Exception ex)
                 {
                     _progress.OnLog(LogLevel.Warning, $"Failed to get CDN info for {app.Title} ({app.AppId}): {ex.Message}");
                     // Continue with other games
+                    failedApps++;
                 }
             }
 
@@ -167,6 +177,7 @@ public sealed class EpicPrefillApi : IDisposable
             return new CdnInfoResult
             {
                 Apps = results,
+                FailedApps = failedApps,
                 Message = $"Retrieved CDN info for {results.Count} of {allGames.Count} games"
             };
         }
@@ -232,7 +243,15 @@ public sealed class EpicPrefillApi : IDisposable
 
                 if (!gamesByAppId.TryGetValue(appId, out var game))
                 {
-                    apps.Add(new AppStatus { AppId = appId, Name = appId, DownloadSize = 0, IsUpToDate = false });
+                    apps.Add(new AppStatus
+                    {
+                        AppId = appId,
+                        Name = appId,
+                        DownloadSize = 0,
+                        IsUpToDate = false,
+                        UnavailableReason = "Failed to calculate size",
+                        UnavailableReasonCode = "size-failed"
+                    });
                     continue;
                 }
 
@@ -240,7 +259,7 @@ public sealed class EpicPrefillApi : IDisposable
                 // an older manager has no list, and then the container's own markers decide, as before.
                 var isUpToDate = CachedAppInput.IsUpToDateForStatus(cachedApps, appId, game.BuildVersion,
                     _epicManager.IsAppUpToDate(game) == true);
-                long downloadSize = 0;
+                long? downloadSize = null;
 
                 if (!isUpToDate)
                 {
@@ -252,19 +271,26 @@ public sealed class EpicPrefillApi : IDisposable
                     {
                         throw;
                     }
+                    catch (EpicLoginException)
+                    {
+                        throw;
+                    }
                     catch (Exception ex)
                     {
                         _progress.OnLog(LogLevel.Warning, $"Failed to get size for {game.Title}: {ex.Message}");
                     }
                 }
 
-                totalDownloadSize += downloadSize;
+                bool sizeFailed = downloadSize == null && !isUpToDate;
+                totalDownloadSize += downloadSize ?? 0;
                 apps.Add(new AppStatus
                 {
                     AppId = appId,
                     Name = game.Title,
-                    DownloadSize = downloadSize,
-                    IsUpToDate = isUpToDate
+                    DownloadSize = downloadSize ?? 0,
+                    IsUpToDate = isUpToDate,
+                    UnavailableReason = sizeFailed ? "Failed to calculate size" : null,
+                    UnavailableReasonCode = sizeFailed ? "size-failed" : null
                 });
             }
 
@@ -275,6 +301,10 @@ public sealed class EpicPrefillApi : IDisposable
             };
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (EpicLoginException)
         {
             throw;
         }
@@ -783,7 +813,6 @@ public sealed class EpicPrefillApi : IDisposable
         if (_isDisposed) return;
 
         Shutdown();
-        _epicManager?.Dispose();
         _isDisposed = true;
     }
 

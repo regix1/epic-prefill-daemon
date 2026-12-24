@@ -84,7 +84,7 @@ public sealed class EpicManifestCancellationTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => request);
     }
 
-    private static UserAccountManager CreateAccountManager()
+    internal static UserAccountManager CreateAccountManager()
     {
         var manager = (UserAccountManager)Activator.CreateInstance(
             typeof(UserAccountManager),
@@ -103,7 +103,7 @@ public sealed class EpicManifestCancellationTests
         return manager;
     }
 
-    private static AppInfo CreateApp()
+    internal static AppInfo CreateApp()
     {
         var id = Guid.NewGuid().ToString("N");
         return new AppInfo
@@ -116,7 +116,7 @@ public sealed class EpicManifestCancellationTests
         };
     }
 
-    private static ManifestUrl CreateManifestUrl()
+    internal static ManifestUrl CreateManifestUrl()
         => new()
         {
             ManifestDownloadUrl = "http://example.test/manifest",

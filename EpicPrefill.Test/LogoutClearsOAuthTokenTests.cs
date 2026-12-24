@@ -40,7 +40,7 @@ namespace EpicPrefill.Test
             }
         }
 
-        private sealed class NeverCalledAuthProvider : IEpicAuthProvider
+        internal sealed class NeverCalledAuthProvider : IEpicAuthProvider
         {
             public Task<string> GetAuthorizationCodeAsync(string authUrl, CancellationToken cancellationToken = default)
                 => throw new InvalidOperationException("Should not be called: token on disk is not expired.");

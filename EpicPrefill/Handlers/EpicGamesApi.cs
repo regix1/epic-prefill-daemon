@@ -5,13 +5,12 @@
     /// The methods here are intended to query the API and return the data as is with no transformations,
     /// however fields that are not needed by EpicPrefill will be omitted for the sake of simplicity.
     /// </summary>
-    public sealed class EpicGamesApi : IDisposable
+    [SuppressMessage("Design", "CA1001:Types that own disposable fields should be disposable", Justification = "A read can still hold the lock when a log out ends the session, and it owns no handle.")]
+    public sealed class EpicGamesApi
     {
         private readonly IAnsiConsole _ansiConsole;
         private readonly HttpClientFactory _httpClientFactory;
         private readonly SemaphoreSlim _catalogLock = new(1, 1);
-
-        public void Dispose() => _catalogLock.Dispose();
 
         private const string LauncherHost = "https://launcher-public-service-prod06.ol.epicgames.com";
         private const string CatalogHost = "https://catalog-public-service-prod06.ol.epicgames.com";
@@ -123,7 +122,8 @@
             using var httpClient = await _httpClientFactory.GetHttpClientAsync(cancellationToken);
             using var permit = PrefillRun.Current == null ? null : await PrefillRun.Current.AcquireAsync(cancellationToken);
             using var response = await httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-            if (response.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+            // A 403 here can be about playtime only. A refused account is already refused at the owned apps request.
+            if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized)
             {
                 throw new EpicLoginException("auth-lost");
             }
@@ -245,16 +245,7 @@
                         // every retry and never converges. [13]
                         if (unsavedApps > 0)
                         {
-                            try
-                            {
-                                await SaveMetadataCacheAsync(metadataDictionary);
-                            }
-                            catch (Exception e)
-                            {
-                                // Best effort while unwinding: a write failure here must not replace the
-                                // exception that is already on its way out.
-                                FileLogger.LogExceptionNoStackTrace("Writing the app metadata cache", e);
-                            }
+                            await SaveMetadataCacheAsync(metadataDictionary);
                         }
                     }
                 });
@@ -282,6 +273,12 @@
             {
                 await File.WriteAllTextAsync(temporary, serialized, CancellationToken.None);
                 File.Move(temporary, MetadataCachePath, true);
+            }
+            catch (Exception e)
+            {
+                // The loaded details are in memory, so a failed write must not end the load, nor replace an exception
+                // that is already on its way out.
+                FileLogger.LogExceptionNoStackTrace("Writing the app metadata cache", e);
             }
             finally
             {
@@ -331,7 +328,8 @@
                 request,
                 HttpCompletionOption.ResponseHeadersRead,
                 cancellationToken);
-            if (response.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+            // A 403 here can be about this one game. A refused account is already refused at the owned apps request.
+            if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized)
             {
                 throw new EpicLoginException("auth-lost");
             }
@@ -370,7 +368,8 @@
                 requestMessage,
                 HttpCompletionOption.ResponseHeadersRead,
                 cancellationToken);
-            if (response.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+            // A 403 here can be about this one game. A refused account is already refused at the owned apps request.
+            if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized)
             {
                 throw new EpicLoginException("auth-lost");
             }
@@ -390,7 +389,7 @@
 
             var allManifests = deserialized.elements.First().manifests.ToList();
             //TODO document why this is.  I don't remember exactly why it needs to be the one that has this query param.
-            return allManifests.First(e => e.queryParams.Any(e2 => e2.Name == "f_token"));
+            return allManifests.First(e => e.queryParams?.Any(e2 => e2.Name == "f_token") == true);
         }
     }
 }

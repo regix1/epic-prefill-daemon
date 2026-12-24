@@ -96,7 +96,7 @@ public sealed class AutoLoginProtocolTests
             .GetMethod("HandleCommandAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
             .Invoke(commands, new object[] { request, CancellationToken.None })!;
 
-    private static EncryptedCredentialResponse Encrypt(CredentialChallenge challenge, string cleartext)
+    internal static EncryptedCredentialResponse Encrypt(CredentialChallenge challenge, string cleartext)
     {
         var serverPublicKey = Convert.FromBase64String(challenge.ServerPublicKey);
         using var client = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);

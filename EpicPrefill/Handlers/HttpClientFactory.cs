@@ -28,7 +28,7 @@
         {
             if (_userAccountManager.OauthTokenIsExpired())
             {
-                await _userAccountManager.LoginAsync(cancellationToken);
+                await _userAccountManager.LoginAsync(interactive: false, cancellationToken);
             }
             var token = _userAccountManager.OauthToken ?? throw new EpicLoginException("auth-lost");
 

@@ -72,6 +72,11 @@
                         cancellationToken.ThrowIfCancellationRequested();
                         File.Move(temporary, cachedFileName, true);
                     }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        // The manifest is in memory, so a cache file that cannot be written must not end the prefill.
+                        FileLogger.LogExceptionNoStackTrace("Writing the manifest cache", ex);
+                    }
                     finally
                     {
                         if (File.Exists(temporary)) { File.Delete(temporary); }

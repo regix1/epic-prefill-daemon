@@ -112,12 +112,13 @@ namespace EpicPrefill.Handlers
         // volume can never both "win" and last-writer-wins each other's key - the loser instead reads
         // back whatever the winner wrote. A corrupt (non-Base64), wrong-length, or missing key file is
         // regenerated rather than thrown on; any account file it previously protected becomes
-        // undecryptable, which the guarded Decrypt call sites discard.
+        // undecryptable, which the guarded Decrypt call sites discard. A key file that exists but cannot
+        // be read is left alone, and the read error is thrown.
         private static byte[] LoadOrCreateKeyFile()
         {
             var keyPath = Path.Combine(AppConfig.ConfigDir, "storage.key");
 
-            var existing = TryReadValidKeyFile(keyPath);
+            byte[]? existing = TryReadValidKeyFile(keyPath, out bool broken);
             if (existing != null)
             {
                 return existing;
@@ -125,8 +126,9 @@ namespace EpicPrefill.Handlers
 
             // Either missing, or present-but-invalid (corrupt/wrong-length/torn write). In the invalid
             // case, clear it first so the exclusive create below isn't permanently blocked by known-bad
-            // content - safe because we already established that content is unusable to any reader.
-            if (File.Exists(keyPath))
+            // content - safe because we already established that content is unusable to any reader. A file
+            // that was missing a moment ago and exists now is another container's new key, and stays.
+            if (broken)
             {
                 try { File.Delete(keyPath); } catch { /* another writer may already be replacing it */ }
             }
@@ -146,10 +148,17 @@ namespace EpicPrefill.Handlers
             CryptographicOperations.ZeroMemory(key);
             for (var attempt = 0; attempt < 5; attempt++)
             {
-                var winner = TryReadValidKeyFile(keyPath);
-                if (winner != null)
+                try
                 {
-                    return winner;
+                    byte[]? winner = TryReadValidKeyFile(keyPath, out _);
+                    if (winner != null)
+                    {
+                        return winner;
+                    }
+                }
+                catch (Exception ex) when (attempt < 4 && ex is (IOException or UnauthorizedAccessException))
+                {
+                    // The winner may still be writing.
                 }
                 Thread.Sleep(20);
             }
@@ -159,35 +168,44 @@ namespace EpicPrefill.Handlers
 
         /// <summary>
         /// Reads and validates the key file: must be valid Base64 decoding to exactly <see cref="KeySize"/>
-        /// bytes. Returns null (never throws) for "file missing", "corrupt Base64", "wrong length"
-        /// (e.g. a torn/partial write), "read raced a concurrent writer", or "unreadable due to file
-        /// permissions" - all treated identically by the caller (regenerate or retry; the unconditional
-        /// delete-before-recreate step in <see cref="LoadOrCreateKeyFile"/> best-effort clears an
-        /// unreadable file the same way it clears a corrupt one).
+        /// bytes. Returns null for "file missing", and for "corrupt Base64" or "wrong length" (e.g. a
+        /// torn/partial write) with <paramref name="broken"/> set. Broken content and a refused read are
+        /// tried again a few times first, because another container may still be writing the file. A read
+        /// that stays refused is thrown: it says nothing about the content, and replacing that key would
+        /// make the saved login undecryptable.
         /// </summary>
-        private static byte[]? TryReadValidKeyFile(string keyPath)
+        private static byte[]? TryReadValidKeyFile(string keyPath, out bool broken)
         {
-            if (!File.Exists(keyPath))
+            for (int attempt = 1; ; attempt++)
             {
-                return null;
-            }
+                broken = false;
+                try
+                {
+                    byte[] key = System.Convert.FromBase64String(File.ReadAllText(keyPath).Trim());
+                    if (key.Length == KeySize)
+                    {
+                        return key;
+                    }
+                    broken = true;
+                }
+                catch (FormatException)
+                {
+                    broken = true;
+                }
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+                {
+                    return null;
+                }
+                catch (Exception ex) when (attempt < 5 && ex is (IOException or UnauthorizedAccessException))
+                {
+                    // Tried again below.
+                }
 
-            try
-            {
-                var key = System.Convert.FromBase64String(File.ReadAllText(keyPath).Trim());
-                return key.Length == KeySize ? key : null;
-            }
-            catch (FormatException)
-            {
-                return null;
-            }
-            catch (IOException)
-            {
-                return null;
-            }
-            catch (UnauthorizedAccessException)
-            {
-                return null;
+                if (attempt == 5)
+                {
+                    return null;
+                }
+                Thread.Sleep(20);
             }
         }
 

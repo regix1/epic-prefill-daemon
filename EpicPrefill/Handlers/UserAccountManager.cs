@@ -52,7 +52,12 @@ namespace EpicPrefill.Handlers
             _client.DefaultRequestHeaders.Add("User-Agent", AppConfig.DefaultUserAgent);
         }
 
-        public async Task LoginAsync(CancellationToken cancellationToken = default)
+        /// <param name="interactive">
+        /// True for the login command, which asks for a sign-in code when the saved login is gone. False for a request
+        /// that only needs a fresh token: nobody waits to answer a prompt there, so a refused refresh throws auth-lost.
+        /// </param>
+        /// <param name="cancellationToken">Token that cancels the login request.</param>
+        public async Task LoginAsync(bool interactive = true, CancellationToken cancellationToken = default)
         {
             await _loginLock.WaitAsync(cancellationToken);
             try
@@ -68,11 +73,12 @@ namespace EpicPrefill.Handlers
                 {
                     cancellationToken.ThrowIfCancellationRequested();
 
+                    bool refreshTokenRefused = false;
                     try
                     {
                         long generation;
                         lock (_tokenLock) { generation = _generation; }
-                        var requestParams = await BuildRequestParamsAsync(cancellationToken);
+                        Dictionary<string, string> requestParams = await BuildRequestParamsAsync(interactive, cancellationToken);
 
                         var authUri = new Uri($"https://{OauthHost}/account/api/oauth/token");
                         using var request = new HttpRequestMessage(HttpMethod.Post, authUri);
@@ -88,6 +94,8 @@ namespace EpicPrefill.Handlers
                         {
                             var errorBody = await response.Content.ReadAsStringAsync(cancellationToken);
                             CheckForCorrectiveAction(errorBody);
+                            // A 403 can also refuse the address, which a new code would not change, so the error code decides.
+                            refreshTokenRefused = response.StatusCode == System.Net.HttpStatusCode.Forbidden && NamesRefusedRefreshToken(errorBody);
                             // Not a corrective action - throw generic HTTP error
                             response.EnsureSuccessStatusCode();
                         }
@@ -118,14 +126,14 @@ namespace EpicPrefill.Handlers
                     }
                     catch (Exception e)
                     {
-                        if (PrefillRun.Current != null && e is HttpRequestException { StatusCode: System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden })
+                        if (!interactive && e is HttpRequestException { StatusCode: System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden })
                         {
                             throw new EpicLoginException("auth-lost");
                         }
                         FileLogger.LogExceptionNoStackTrace("Epic token exchange failed", e);
-                        if (PrefillRun.Current != null) { throw; }
+                        if (!interactive) { throw; }
                         // If the login failed due to a bad request then we'll clear out the existing token and try again
-                        if (e is HttpRequestException { StatusCode: System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.Unauthorized })
+                        if (refreshTokenRefused || e is HttpRequestException { StatusCode: System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.Unauthorized })
                         {
                             OauthToken = null;
                         }
@@ -134,7 +142,7 @@ namespace EpicPrefill.Handlers
                     retryCount++;
                 }
 
-                if (retryCount >= MaxRetries)
+                if (OauthTokenIsExpired())
                 {
                     throw new EpicLoginException("Unable to login to Epic!  Try again in a few moments...");
                 }
@@ -142,6 +150,20 @@ namespace EpicPrefill.Handlers
             finally
             {
                 _loginLock.Release();
+            }
+        }
+
+        /// <summary>
+        /// Marks the access token expired after Epic refused it, in memory and in the store file, so the next login
+        /// cannot reuse it before its stored expiry. The refresh token stays, so that login asks for a new one.
+        /// </summary>
+        public void ExpireToken()
+        {
+            lock (_tokenLock)
+            {
+                if (_token == null) { return; }
+                _token.ExpiresAt = DateTime.UtcNow;
+                Save(_token);
             }
         }
 
@@ -193,10 +215,26 @@ namespace EpicPrefill.Handlers
             }
         }
 
+        private static bool NamesRefusedRefreshToken(string responseBody)
+        {
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(responseBody);
+                return doc.RootElement.TryGetProperty("errorCode", out JsonElement errorCode)
+                    && errorCode.GetString()?.EndsWith(".invalid_refresh_token", StringComparison.Ordinal) == true;
+            }
+            catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+            {
+                // A block page is not Epic's error reply.
+                return false;
+            }
+        }
+
         private async Task<Dictionary<string, string>> BuildRequestParamsAsync(
+            bool interactive,
             CancellationToken cancellationToken = default)
         {
-            if (PrefillRun.Current != null && (OauthToken == null || RefreshTokenIsExpired()))
+            if (!interactive && (OauthToken == null || RefreshTokenIsExpired()))
             {
                 throw new EpicLoginException("auth-lost");
             }
@@ -258,46 +296,49 @@ namespace EpicPrefill.Handlers
         //TODO document
         public static UserAccountManager LoadFromFile(IAnsiConsole ansiConsole, IEpicAuthProvider authProvider)
         {
-            if (!File.Exists(AppConfig.AccountSettingsStorePath))
+            var accountManager = new UserAccountManager(ansiConsole, authProvider);
+            string rawContent;
+            try
             {
-                return new UserAccountManager(ansiConsole, authProvider);
+                rawContent = File.ReadAllText(AppConfig.AccountSettingsStorePath).Trim();
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                // Only a missing file means that no login is saved. Any other error is thrown, because the next
+                // sign-in would be saved over the login that could not be read.
+                return accountManager;
             }
 
-            var accountManager = new UserAccountManager(ansiConsole, authProvider);
-            var rawContent = File.ReadAllText(AppConfig.AccountSettingsStorePath).Trim();
-
-            if (TokenStorageEncryption.IsEncrypted(rawContent))
+            try
             {
-                // Normal path: decrypt then deserialize
-                string json;
+                if (TokenStorageEncryption.IsEncrypted(rawContent))
+                {
+                    // Normal path: decrypt then deserialize
+                    string json = TokenStorageEncryption.Decrypt(rawContent);
+                    accountManager.OauthToken = JsonSerializer.Deserialize(json, SerializationContext.Default.OauthToken);
+                }
+                else
+                {
+                    // Migration path: file is legacy plaintext JSON — load it then immediately re-save encrypted
+                    ansiConsole.LogMarkupLine("Migrating account credentials to encrypted storage...");
+                    accountManager.OauthToken = JsonSerializer.Deserialize(rawContent, SerializationContext.Default.OauthToken);
+                    accountManager.Save();
+                }
+            }
+            catch (Exception ex) when (ex is CryptographicException or FormatException or JsonException)
+            {
+                // Store was encrypted under a key this container cannot reproduce
+                // (pre-key-file build, or lost key file), or a stopped write left it cut off or empty. Discard and
+                // start fresh - the user must log in again once; afterwards the key travels with the volume.
+                ansiConsole.LogMarkupLine(LightYellow("Stored credentials could not be decrypted; discarded stale token store, please log in again."));
                 try
                 {
-                    json = TokenStorageEncryption.Decrypt(rawContent);
+                    File.Delete(AppConfig.AccountSettingsStorePath);
                 }
-                catch (CryptographicException)
+                catch (Exception)
                 {
-                    // Store was encrypted under a key this container cannot reproduce
-                    // (pre-key-file build, or lost key file). Discard and start fresh -
-                    // the user must log in again once; afterwards the key travels with the volume.
-                    ansiConsole.LogMarkupLine(LightYellow("Stored credentials could not be decrypted; discarded stale token store, please log in again."));
-                    try
-                    {
-                        File.Delete(AppConfig.AccountSettingsStorePath);
-                    }
-                    catch (Exception)
-                    {
-                        // Deletion is best-effort; a fresh Save() overwrites it anyway.
-                    }
-                    return new UserAccountManager(ansiConsole, authProvider);
+                    // Deletion is best-effort; a fresh Save() overwrites it anyway.
                 }
-                accountManager.OauthToken = JsonSerializer.Deserialize(json, SerializationContext.Default.OauthToken);
-            }
-            else
-            {
-                // Migration path: file is legacy plaintext JSON — load it then immediately re-save encrypted
-                ansiConsole.LogMarkupLine("Migrating account credentials to encrypted storage...");
-                accountManager.OauthToken = JsonSerializer.Deserialize(rawContent, SerializationContext.Default.OauthToken);
-                accountManager.Save();
             }
 
             return accountManager;
@@ -311,8 +352,12 @@ namespace EpicPrefill.Handlers
             var temporary = AppConfig.AccountSettingsStorePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
-                File.WriteAllText(temporary, encrypted);
-                TokenStorageEncryption.SetRestrictivePermissions(temporary);
+                using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    TokenStorageEncryption.SetRestrictivePermissions(temporary);
+                    stream.Write(System.Text.Encoding.UTF8.GetBytes(encrypted));
+                    stream.Flush(true);
+                }
                 File.Move(temporary, AppConfig.AccountSettingsStorePath, true);
             }
             finally
@@ -343,9 +388,9 @@ namespace EpicPrefill.Handlers
 
                 return JsonSerializer.Deserialize(json, SerializationContext.Default.OauthToken);
             }
-            catch (CryptographicException)
+            catch (Exception ex) when (ex is CryptographicException or FormatException)
             {
-                // Store was encrypted under a key this container cannot reproduce. Discard the
+                // Store was encrypted under a key this container cannot reproduce, or its text was cut off. Discard the
                 // stale file so a subsequent LoadFromFile() self-heals instead of failing again.
                 try
                 {
@@ -355,6 +400,11 @@ namespace EpicPrefill.Handlers
                 {
                     // Deletion is best-effort.
                 }
+                return null;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // The store or its key could not be read this time. Both files stay for the next read.
                 return null;
             }
             catch (JsonException)
@@ -409,7 +459,11 @@ namespace EpicPrefill.Handlers
                 {
                     var errorBody = await response.Content.ReadAsStringAsync(cancellationToken);
                     CheckForCorrectiveAction(errorBody);
-                    throw new EpicLoginException("Headless login failed - the supplied refresh token was rejected by Epic.");
+                    if (response.StatusCode is System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+                    {
+                        throw new EpicLoginException("Headless login failed - the supplied refresh token was rejected by Epic.");
+                    }
+                    throw new EpicLoginException($"Headless login failed - Epic answered HTTP {(int)response.StatusCode}. Try again in a few moments.");
                 }
 
                 using var responseStream = await response.Content.ReadAsStreamAsync(cancellationToken);

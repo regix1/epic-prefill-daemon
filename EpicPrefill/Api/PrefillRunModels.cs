@@ -161,6 +161,10 @@ public class AppStatus
     public string Name { get; init; } = "";
     public long DownloadSize { get; init; }
     public bool IsUpToDate { get; init; }
+    /// <summary>Why the size is missing, in words; null when it is known.</summary>
+    public string? UnavailableReason { get; init; }
+    /// <summary>The same reason as a key a client can translate: <c>size-failed</c>.</summary>
+    public string? UnavailableReasonCode { get; init; }
 }
 
 public class SelectedAppsStatus
@@ -188,6 +192,8 @@ public class CdnInfo
 public class CdnInfoResult
 {
     public List<CdnInfo> Apps { get; init; } = new();
+    /// <summary>How many games are missing from <see cref="Apps"/> because their read failed.</summary>
+    public int FailedApps { get; init; }
     public string? Message { get; init; }
 }
 

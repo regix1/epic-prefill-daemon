@@ -1,7 +1,10 @@
 using System.Reflection;
+using System.Text.Json;
 using EpicPrefill.Api;
 using EpicPrefill.Handlers;
+using EpicPrefill.Models.ApiResponses;
 using EpicPrefill.Settings;
+using LancachePrefill.Common;
 using Xunit;
 
 namespace EpicPrefill.Test
@@ -76,6 +79,51 @@ namespace EpicPrefill.Test
             // Before the fix: only _accountPath was deleted; storage.key survived.
             Assert.False(File.Exists(_accountPath), "Account file should be deleted after logout.");
             Assert.False(File.Exists(_keyPath), "storage.key should be deleted after logout.");
+        }
+
+        [Theory]
+        [InlineData("cancel-login", true)]
+        [InlineData("logout", false)]
+        public async Task ALoginThatSavesLateIsDeletedOnlyAfterALogOut(string ending, bool kept)
+        {
+            TaskCompletionSource entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            TaskCompletionSource release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using SocketCommandInterface commands = new SocketCommandInterface(0, async (_, _) =>
+            {
+                entered.TrySetResult();
+                await release.Task;
+                File.WriteAllText(_accountPath, "{}");
+            });
+            CommandResponse challenge = await DaemonCommandTests.SendAsync(commands,
+                new CommandRequest { Id = "challenge", Type = "get-auto-login-challenge" });
+            EncryptedCredentialResponse saved = AutoLoginProtocolTests.Encrypt(
+                Assert.IsType<CredentialChallenge>(challenge.Data),
+                JsonSerializer.Serialize(new RefreshTokenLogin { RefreshToken = "saved-refresh-token" },
+                    DaemonSerializationContext.Default.RefreshTokenLogin));
+            CommandResponse login = await DaemonCommandTests.SendAsync(commands, new CommandRequest
+            {
+                Id = "login",
+                Type = "provide-auto-login",
+                Parameters = new Dictionary<string, string>
+                {
+                    ["challengeId"] = saved.ChallengeId,
+                    ["clientPublicKey"] = saved.ClientPublicKey,
+                    ["encryptedCredential"] = saved.EncryptedCredential,
+                    ["nonce"] = saved.Nonce,
+                    ["tag"] = saved.Tag
+                }
+            });
+            Assert.True(login.Success, login.Error);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            await DaemonCommandTests.SendAsync(commands, new CommandRequest { Id = "end", Type = ending })
+                .WaitAsync(TimeSpan.FromSeconds(20));
+            release.TrySetResult();
+            Task running = (Task)typeof(SocketCommandInterface)
+                .GetField("_loginTask", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(commands)!;
+            await running.WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.Equal(kept, File.Exists(_accountPath));
         }
     }
 }

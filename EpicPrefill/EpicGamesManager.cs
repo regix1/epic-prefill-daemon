@@ -1,7 +1,7 @@
 ﻿namespace EpicPrefill
 {
 #nullable enable annotations
-    public sealed class EpicGamesManager : IDisposable
+    public sealed class EpicGamesManager
     {
         private readonly IAnsiConsole _ansiConsole;
         private readonly DownloadArguments _downloadArgs;
@@ -40,9 +40,12 @@
         /// </summary>
         public void ClearOAuthToken() => _userAccountManager.OauthToken = null;
 
+        /// <summary>Marks the access token Epic refused as expired. See <see cref="UserAccountManager.ExpireToken"/>.</summary>
+        public void ExpireToken() => _userAccountManager.ExpireToken();
+
         public async Task InitializeAsync(CancellationToken cancellationToken = default)
         {
-            await _userAccountManager.LoginAsync(cancellationToken);
+            await _userAccountManager.LoginAsync(cancellationToken: cancellationToken);
         }
 
         public async Task DownloadMultipleAppsAsync(PrefillAppOrder order, bool force = false, List<string>? manualIds = null, PrefillRun? run = null, CancellationToken cancellationToken = default)
@@ -340,14 +343,17 @@
             foreach (Asset asset in ownedAssets)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                // Epic's catalog has no entry for a delisted game, which the account still owns.
+                AppMetadataResponse? entry = appMetadata?.GetValueOrDefault(asset.AppId);
                 var app = new AppInfo
                 {
                     AppId = asset.AppId,
                     BuildVersion = asset.BuildVersion,
                     CatalogItemId = asset.CatalogItemId,
                     Namespace = asset.Namespace,
-                    Title = includeDetails ? appMetadata![asset.AppId].Title : asset.AppId,
-                    KeyImages = includeDetails ? appMetadata![asset.AppId].KeyImages : new List<KeyImage>()
+                    Title = entry?.Title ?? asset.AppId,
+                    CatalogTitle = entry?.Title,
+                    KeyImages = entry?.KeyImages ?? new List<KeyImage>()
                 };
                 ownedApps.Add(app);
             }
@@ -386,11 +392,6 @@
             cancellationToken.ThrowIfCancellationRequested();
             var chunkDownloadQueue = _manifestHandler.ParseManifest(rawManifestBytes, manifestDownloadUrl);
             return chunkDownloadQueue.Sum(e => (long)e.DownloadSizeBytes);
-        }
-
-        public void Dispose()
-        {
-            _epicApi.Dispose();
         }
 
         #region Select Apps

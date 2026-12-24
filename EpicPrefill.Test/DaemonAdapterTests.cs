@@ -229,7 +229,7 @@ public sealed class DaemonAdapterTests
             var listedBeforeAdmission = runs.Contains("held");
             release.Set();
             await holder;
-            var ack = await ReadResponseAsync(stream).WaitAsync(TimeSpan.FromSeconds(5));
+            CommandResponse ack = await ReadResponseAsync(stream).WaitAsync(TimeSpan.FromSeconds(5));
             Assert.True(ack.Success);
             Assert.False(listedBeforeAdmission);
         }
@@ -497,9 +497,18 @@ public sealed class DaemonAdapterTests
 
     private static async Task<CommandResponse> ReadResponseAsync(NetworkStream stream)
     {
-        using var frame = await ReadJsonFrameAsync(stream);
-        return frame.RootElement.Deserialize(DaemonSerializationContext.Default.CommandResponse)
-            ?? throw new InvalidOperationException("Response frame was empty.");
+        while (true)
+        {
+            using JsonDocument frame = await ReadJsonFrameAsync(stream);
+            // An event, such as a run's progress, can arrive before the answer. Only events carry a type.
+            if (frame.RootElement.TryGetProperty("type", out _))
+            {
+                continue;
+            }
+
+            return frame.RootElement.Deserialize(DaemonSerializationContext.Default.CommandResponse)
+                ?? throw new InvalidOperationException("Response frame was empty.");
+        }
     }
 
     private static async Task<JsonDocument> ReadJsonFrameAsync(NetworkStream stream)

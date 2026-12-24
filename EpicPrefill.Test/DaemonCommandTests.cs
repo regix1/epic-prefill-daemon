@@ -361,6 +361,119 @@ public sealed class DaemonCommandTests
         finally { File.Delete(marker); }
     }
 
+    private const string OwnedAppsPath = "/assets/Windows";
+    private const string OneGamePath = "/assets/v2/";
+
+    [Theory]
+    [InlineData("get-owned-games", OwnedAppsPath)]
+    [InlineData("get-cdn-info", OwnedAppsPath)]
+    [InlineData("get-cdn-info", OneGamePath)]
+    [InlineData("get-selected-apps-status", OwnedAppsPath)]
+    [InlineData("get-selected-apps-status", OneGamePath)]
+    [InlineData("check-cache-status", OwnedAppsPath)]
+    public async Task ACommandEpicRefusesSignsTheDaemonOut(string type, string refusedPath)
+    {
+        using var service = new EpicService(HeldRequest.None) { RefusedPath = refusedPath };
+        using SocketCommandInterface commands = SignedIn(service);
+        CommandRequest request = Command(type);
+        request.Parameters = new() { ["cachedApps"] = type == "check-cache-status" ? "[{\"appId\":\"a\"}]" : "[]" };
+
+        CommandResponse reply = await SendAsync(commands, request);
+
+        Assert.True(reply.RequiresLogin, $"{type} answered success={reply.Success}, error={reply.Error}");
+        AssertRefused(reply, "auth-lost");
+        Assert.False(Assert.IsType<StatusData>((await SendAsync(commands, Command("status"))).Data).IsLoggedIn);
+        // The refused token is not sent again.
+        int sent = service.Sent;
+        Assert.True((await SendAsync(commands, Command("get-owned-games"))).RequiresLogin);
+        Assert.Equal(sent, service.Sent);
+    }
+
+    [Fact]
+    public async Task OneGameEpicForbidsLeavesTheDaemonSignedIn()
+    {
+        using var service = new EpicService(HeldRequest.None) { RefusedPath = OneGamePath, RefusalStatus = HttpStatusCode.Forbidden };
+        using SocketCommandInterface commands = SignedIn(service);
+
+        CommandResponse reply = await SendAsync(commands, Command("get-cdn-info"));
+
+        Assert.True(reply.Success, reply.Error);
+        Assert.Empty(Assert.IsType<CdnInfoResult>(reply.Data).Apps);
+        Assert.True(Assert.IsType<StatusData>((await SendAsync(commands, Command("status"))).Data).IsLoggedIn);
+    }
+
+    [Fact]
+    public async Task ARefusalOfAnEarlierSessionLeavesTheNewOneSignedIn()
+    {
+        using var service = new EpicService(HeldRequest.None) { RefusedPath = OwnedAppsPath };
+        using SocketCommandInterface commands = SignedIn(service);
+        IEpicAuthProvider auth = (IEpicAuthProvider)typeof(SocketCommandInterface)
+            .GetField("_authProvider", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(commands)!;
+        using var next = new EpicPrefillApi(auth);
+        // Log out and a new login replace the session while the request is on its way.
+        service.BeforeRefusal = () => SetField(commands, "_api", next);
+
+        Assert.True((await SendAsync(commands, Command("get-owned-games"))).RequiresLogin);
+
+        Assert.True(Assert.IsType<StatusData>((await SendAsync(commands, Command("status"))).Data).IsLoggedIn);
+    }
+
+    [Fact]
+    public async Task AGameEpicNoLongerListsStaysInTheListsWithoutAName()
+    {
+        using var service = new EpicService(HeldRequest.None) { DelistedAppId = Guid.NewGuid().ToString("N") };
+        using SocketCommandInterface commands = SignedIn(service);
+
+        CommandResponse games = await SendAsync(commands, Command("get-owned-games"));
+        Assert.True(games.Success, games.Error);
+        List<OwnedGame> owned = Assert.IsType<List<OwnedGame>>(games.Data);
+        Assert.Equal(2, owned.Count);
+        Assert.Equal("Held app", owned.Single(game => game.AppId == service.AppId).Name);
+        Assert.Equal("", owned.Single(game => game.AppId == service.DelistedAppId).Name);
+
+        CommandResponse cdn = await SendAsync(commands, Command("get-cdn-info"));
+        Assert.True(cdn.Success, cdn.Error);
+        List<CdnInfo> patterns = Assert.IsType<CdnInfoResult>(cdn.Data).Apps;
+        Assert.Equal(2, patterns.Count);
+        Assert.Equal("", patterns.Single(app => app.AppId == service.DelistedAppId).Name);
+
+        // The status answers success with an error text and no games when the library cannot be read.
+        SelectedAppsStatus status = Assert.IsType<SelectedAppsStatus>((await SendAsync(commands, Estimate())).Data);
+        Assert.Null(status.Message);
+        Assert.Equal(service.AppId, Assert.Single(status.Apps).AppId);
+    }
+
+    [Fact]
+    public async Task ARunGoesOnWhenEpicNoLongerListsOneGame()
+    {
+        using var service = new EpicService(HeldRequest.None) { DelistedAppId = Guid.NewGuid().ToString("N") };
+        using SocketCommandInterface commands = SignedIn(service);
+        EpicPrefillApi api = (EpicPrefillApi)typeof(SocketCommandInterface)
+            .GetField("_api", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(commands)!;
+        using var budget = new RequestBudget(4);
+        // Both games are already in the cache, so the run only loads the library and checks them.
+        var run = new PrefillRun("delisted", new PrefillProtocol(128), new RunOptions
+        {
+            AppIds = new[] { service.AppId.ToUpperInvariant(), service.DelistedAppId!.ToUpperInvariant() },
+            CachedApps = new[]
+            {
+                new CachedAppInput { AppId = service.AppId, Revision = "build-1" },
+                new CachedAppInput { AppId = service.DelistedAppId!, Revision = "build-1" }
+            },
+            MaxConcurrency = 1
+        }, budget, new ItemClaims(), NullProgress.Instance);
+
+        PrefillResult? result = null;
+        await run.ExecuteAsync(async token => result = await api.PrefillAsync(run: run, cancellationToken: token), CancellationToken.None);
+
+        Assert.True(result!.Success, result.ErrorMessage);
+        IReadOnlyList<RunItemSnapshot> items = run.Progress.GetPage(0, 10).Items;
+        Assert.Equal(2, items.Count);
+        Assert.All(items, item => Assert.Equal("already_cached", item.Result));
+        Assert.Equal(service.DelistedAppId,
+            items.Single(item => string.Equals(item.AppId, service.DelistedAppId, StringComparison.OrdinalIgnoreCase)).Name);
+    }
+
     private static PrefillRun CreateRun(string operationId, int limit, RequestBudget budget)
         => new(operationId, new PrefillProtocol(128),
             new RunOptions { AppIds = new[] { "APP" }, MaxConcurrency = limit }, budget, new ItemClaims(), NullProgress.Instance);
@@ -379,6 +492,18 @@ public sealed class DaemonCommandTests
         var marker = Path.Combine(AppConfig.TempDir, "held-" + Guid.NewGuid().ToString("N") + ".bin");
         File.WriteAllBytes(marker, new byte[] { 1 });
         return marker;
+    }
+
+    // The one catalog request answers 404 after the session ended. That costs only the game's name, so the read finishes.
+    [Fact]
+    public async Task AReadThatFinishesAfterALogoutAnswersAuthLost()
+    {
+        using var service = new EpicService(HeldRequest.None) { RefusedPath = "/bulk/items", RefusalStatus = HttpStatusCode.NotFound };
+        using SocketCommandInterface commands = SignedIn(service);
+        service.BeforeRefusal = () => typeof(SocketCommandInterface)
+            .GetMethod("CleanupApiInstance", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(commands, null);
+
+        AssertRefused(await SendAsync(commands, Command("get-owned-games")), "auth-lost");
     }
 
     /// <summary>
@@ -402,6 +527,7 @@ public sealed class DaemonCommandTests
         };
         var clients = new HttpClientFactory(console, account, service);
         var manager = new EpicGamesManager(console, new DownloadArguments(), auth);
+        SetField(manager, "_userAccountManager", account);
         SetField(manager, "_epicApi", new EpicGamesApi(console, clients));
         SetField(manager, "_manifestHandler", new ManifestHandler(console, clients));
         var api = new EpicPrefillApi(auth);
@@ -412,7 +538,7 @@ public sealed class DaemonCommandTests
         return commands;
     }
 
-    private static void SetField(object target, string name, object value)
+    internal static void SetField(object target, string name, object value)
         => target.GetType().GetField(name, BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(target, value);
 
     private static void AssertRefused(CommandResponse reply, string errorCode)
@@ -445,7 +571,7 @@ public sealed class DaemonCommandTests
         }
     };
 
-    private static Task<CommandResponse> SendAsync(SocketCommandInterface commands, CommandRequest request,
+    internal static Task<CommandResponse> SendAsync(SocketCommandInterface commands, CommandRequest request,
         CancellationToken cancellationToken = default)
         => (Task<CommandResponse>)typeof(SocketCommandInterface)
             .GetMethod("HandleCommandAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
@@ -523,6 +649,12 @@ public sealed class DaemonCommandTests
 
         // A new app every time, so no manifest or catalog entry cached by an earlier test answers in its place.
         public string AppId { get; } = Guid.NewGuid().ToString("N");
+        // A second owned app the catalog no longer has an entry for.
+        public string? DelistedAppId { get; init; }
+        // Requests whose path holds this text get RefusalStatus.
+        public string? RefusedPath { get; init; }
+        public HttpStatusCode RefusalStatus { get; init; } = HttpStatusCode.Unauthorized;
+        public Action? BeforeRefusal { get; set; }
         public Task Held => _held.Task;
         public Task FirstRequest => _firstRequest.Task;
         public int Sent => Volatile.Read(ref _sent);
@@ -532,8 +664,17 @@ public sealed class DaemonCommandTests
             Interlocked.Increment(ref _sent);
             _firstRequest.TrySetResult();
             var uri = request.RequestUri!;
+            if (RefusedPath != null && uri.AbsolutePath.Contains(RefusedPath, StringComparison.Ordinal))
+            {
+                BeforeRefusal?.Invoke();
+                return new HttpResponseMessage(RefusalStatus);
+            }
+            string delisted = DelistedAppId == null ? "" :
+                $$""",{"appName":"{{DelistedAppId}}","buildVersion":"build-1","catalogItemId":"delisted","namespace":"game"}""";
             (HeldRequest Request, string? Body) answer = uri.Host switch
             {
+                "catalog-public-service-prod06.ol.epicgames.com" when uri.Query.Contains("id=delisted", StringComparison.Ordinal) =>
+                    (Request: HeldRequest.None, Body: "{}"),
                 "catalog-public-service-prod06.ol.epicgames.com" => (Request: HeldRequest.Metadata,
                     Body: """{"catalog":{"title":"Held app","keyImages":[]}}"""),
                 // No manifest is served: the estimate records the app's size as unknown and goes on.
@@ -541,7 +682,7 @@ public sealed class DaemonCommandTests
                 _ when uri.AbsolutePath.Contains("/assets/v2/", StringComparison.Ordinal) => (Request: HeldRequest.None,
                     Body: """{"elements":[{"manifests":[{"uri":"https://cdn.test/Builds/held.manifest","queryParams":[{"name":"f_token","value":"token"}]}]}]}"""),
                 _ => (Request: HeldRequest.None,
-                    Body: $$"""[{"appName":"{{AppId}}","buildVersion":"build-1","catalogItemId":"catalog","namespace":"game"}]""")
+                    Body: $$"""[{"appName":"{{AppId}}","buildVersion":"build-1","catalogItemId":"catalog","namespace":"game"}{{delisted}}]""")
             };
             if (answer.Request != HeldRequest.None && answer.Request == held)
             {
