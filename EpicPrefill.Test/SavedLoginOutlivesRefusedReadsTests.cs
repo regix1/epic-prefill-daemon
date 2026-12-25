@@ -1,5 +1,8 @@
 using System.Net;
+using System.Net.Sockets;
+using System.Reflection;
 using System.Text.Json;
+using EpicPrefill.Api;
 using EpicPrefill.Handlers;
 using EpicPrefill.Models.ApiResponses;
 using EpicPrefill.Settings;
@@ -98,6 +101,102 @@ public sealed class SavedLoginOutlivesRefusedReadsTests : IDisposable
         Assert.Equal("new-refresh-token", Load().OauthToken?.RefreshToken);
         Assert.Equal(32, Convert.FromBase64String(File.ReadAllText(KeyPath)).Length);
     }
+
+    // A refused Config folder also refuses the list of finished downloads, which the same sign-in reads.
+    [Theory]
+    [InlineData("login", true)]
+    [InlineData("login", false)]
+    [InlineData("provide-auto-login", true)]
+    [InlineData("provide-auto-login", false)]
+    public async Task ASignInThatCannotReadTheSavedLoginNamesItsReasonAsync(string command, bool onlyTheKey)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        SaveLogin();
+        string refusal = "";
+        JsonElement ending = await SignInFailureAsync(command, () =>
+        {
+            (onlyTheKey ? (Action)RefuseKey : RefuseFolder)();
+            refusal = Record.Exception(() => File.ReadAllText(onlyTheKey ? KeyPath : AccountPath))!.Message;
+        }, onlyTheKey ? OpenKey : OpenFolder);
+
+        Assert.Equal("login-failed", ending.GetProperty("errorCode").GetString());
+        Assert.Equal($"Login failed: {refusal}", ending.GetProperty("message").GetString());
+        Assert.True(ending.TryGetProperty("reasonCode", out JsonElement reason), ending.GetRawText());
+        Assert.Equal("login-file-unreadable", reason.GetString());
+        Assert.Equal(SavedRefreshToken, Load().OauthToken?.RefreshToken);
+    }
+
+    // A plain store is read without the key, and its first save needs the key.
+    [Theory]
+    [InlineData("login")]
+    [InlineData("provide-auto-login")]
+    public async Task ASaveThatFailsAtASignInNamesNoReasonAsync(string command)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        SaveLogin();
+        File.WriteAllText(AccountPath, JsonSerializer.Serialize(
+            RefusedSignInTests.SavedToken(DateTime.UtcNow.AddHours(4)), SerializationContext.Default.OauthToken));
+
+        JsonElement ending = await SignInFailureAsync(command, RefuseKey, OpenKey);
+
+        Assert.Equal("login-failed", ending.GetProperty("errorCode").GetString());
+        Assert.False(ending.TryGetProperty("reasonCode", out _), ending.GetRawText());
+    }
+
+    // Signs in as a connected client while a path is refused, and returns the pushed state that says it failed.
+    private static async Task<JsonElement> SignInFailureAsync(string command, Action refuse, Action open)
+    {
+        string? originalSecret = Environment.GetEnvironmentVariable("PREFILL_SOCKET_SECRET");
+        Environment.SetEnvironmentVariable("PREFILL_SOCKET_SECRET", null);
+        using var commands = new SocketCommandInterface(0);
+        try
+        {
+            await commands.StartAsync();
+            object server = PrivateField(commands, "_socketServer");
+            using var client = new TcpClient();
+            await client.ConnectAsync(IPAddress.Loopback, ((IPEndPoint)((Socket)PrivateField(server, "_listener")).LocalEndPoint!).Port);
+            await ConcurrentPrefillTests.WaitUntilAsync(
+                () => ((System.Collections.IDictionary)PrivateField(server, "_clients")).Count == 1);
+            CommandRequest request = command == "login"
+                ? new CommandRequest { Id = "sign-in", Type = command }
+                : await AutoLoginProtocolTests.SavedLoginRequestAsync(commands);
+
+            refuse();
+            try
+            {
+                CommandResponse started = await DaemonCommandTests.SendAsync(commands, request);
+                Assert.True(started.Success, started.Error);
+                while (true)
+                {
+                    using JsonDocument frame = await CacheStatusTests.ReadJsonFrameAsync(client.GetStream()).WaitAsync(TimeSpan.FromSeconds(10));
+                    if (frame.RootElement.GetProperty("type").GetString() == "auth-state")
+                    {
+                        return frame.RootElement.GetProperty("data").Clone();
+                    }
+                }
+            }
+            finally
+            {
+                open();
+            }
+        }
+        finally
+        {
+            await commands.StopAsync();
+            Environment.SetEnvironmentVariable("PREFILL_SOCKET_SECRET", originalSecret);
+        }
+    }
+
+    private static object PrivateField(object target, string name)
+        => target.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(target)!;
 
     // The new sign-in ends while the path is still refused, or after it can be read again.
     private static async Task<List<string>> CheckBothOrdersAsync(string refused, Action refuse, Action open)

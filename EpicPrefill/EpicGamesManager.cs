@@ -23,8 +23,9 @@
             _progress = progress ?? NullProgress.Instance;
 
             // Setup required classes
-            _appInfoHandler = new AppInfoHandler(_ansiConsole);
+            // The login first: both files are in one folder, and only a refused read of the login names its reason.
             _userAccountManager = UserAccountManager.LoadFromFile(_ansiConsole, _authProvider!);
+            _appInfoHandler = new AppInfoHandler(_ansiConsole);
 
             _httpClientFactory = new HttpClientFactory(_ansiConsole, _userAccountManager);
             _epicApi = new EpicGamesApi(_ansiConsole, _httpClientFactory);

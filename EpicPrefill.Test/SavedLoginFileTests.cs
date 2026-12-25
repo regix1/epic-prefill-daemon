@@ -1,11 +1,20 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Reflection;
+using System.Text.Json;
 using EpicPrefill.Api;
+using EpicPrefill.Handlers;
+using EpicPrefill.Models.ApiResponses;
 using EpicPrefill.Settings;
+using LancachePrefill.Common;
+using Microsoft.AspNetCore.WebUtilities;
+using Spectre.Console;
 
 namespace EpicPrefill.Test;
 
 /// <summary>
-/// The file with the saved login when its disk refuses a delete or left it full of zero bytes. Every test starts with an
-/// empty Config folder.
+/// The file with the saved login when its disk refuses a delete or a save, or left it full of zero bytes, and the login
+/// Epic renewed meanwhile. Every test starts with an empty Config folder.
 /// </summary>
 [Collection("EpicAccountFile")]
 public sealed class SavedLoginFileTests : IDisposable
@@ -41,5 +50,603 @@ public sealed class SavedLoginFileTests : IDisposable
         File.WriteAllBytes(AccountPath, new byte[64]);
 
         Assert.Null(SavedLoginOutlivesRefusedReadsTests.Load().OauthToken);
+    }
+
+    [Fact]
+    public async Task ACodeWhoseLoginCannotBeSavedEndsTheSignInWithThatReasonAsync()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        var codes = new RefusedSignInTests.AuthCodes();
+        using var epic = new RenewingEpic("code-login");
+        UserAccountManager account = UserAccountManager.LoadFromFile(ConcurrentPrefillTests.CreateConsole(), codes);
+        DaemonCommandTests.SetField(account, "_client", new HttpClient(epic));
+
+        Exception? failure = await SignInWithARefusedFolderAsync(account);
+
+        Assert.IsAssignableFrom<IOException>(failure);
+        Assert.Equal(1, codes.Prompts);
+        Assert.Null(account.OauthToken);
+        Assert.Null(SavedLoginOutlivesRefusedReadsTests.Load().OauthToken);
+    }
+
+    [Fact]
+    public async Task ARenewalThatCannotBeSavedFailsOnlyTheCommandThatAskedForItAsync()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        using var epic = new RenewingEpic("command-renewed", "command-renewed-twice");
+        UserAccountManager account = LoadRunOut("command-saved", epic);
+        using SocketCommandInterface commands = SignedIn(account, epic);
+        await StartRunAsync(commands, "works");
+
+        CommandResponse failed;
+        SavedLoginOutlivesRefusedReadsTests.RefuseFolder();
+        try
+        {
+            failed = await DaemonCommandTests.SendAsync(commands, new CommandRequest { Id = "first", Type = "get-owned-games" });
+        }
+        finally
+        {
+            SavedLoginOutlivesRefusedReadsTests.OpenFolder();
+        }
+        CommandResponse next = await DaemonCommandTests.SendAsync(commands, new CommandRequest { Id = "next", Type = "get-owned-games" });
+
+        Assert.False(failed.Success);
+        Assert.Contains(AppConfig.ConfigDir, failed.Error, StringComparison.Ordinal);
+        Assert.False(failed.RequiresLogin);
+        Assert.True(next.Success, next.Error);
+        Assert.Equal("access-of-command-renewed", account.OauthToken.AccessToken);
+        Assert.Equal(["command-saved"], epic.SentTokens);
+        Assert.True(IsActive(commands, "works"), "the other run ended");
+        await AssertSignedInAsync(commands);
+    }
+
+    // The access runs out after the library was read, and the folder is refused only until the second game is asked for.
+    [Fact]
+    public async Task ARenewalThatCannotBeSavedFailsOnlyOneGameOfARunAsync()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        string[] games = ["FIRST", "SECOND", "THIRD"];
+        games = games.Select(name => $"{name}-{Guid.NewGuid():N}".ToUpperInvariant()).ToArray();
+        using var epic = new RenewingEpic("game-renewed", "game-renewed-twice");
+        UserAccountManager account = LoadRunOut("game-saved", epic);
+        account.OauthToken.ExpiresAt = DateTime.UtcNow.AddHours(1);
+        bool refused = false;
+        void OpenOnce()
+        {
+            if (refused) { SavedLoginOutlivesRefusedReadsTests.OpenFolder(); }
+            refused = false;
+        }
+        using var library = new EpicWithGames(games, libraryRead: () =>
+        {
+            account.OauthToken.ExpiresAt = DateTime.UtcNow.AddHours(-1);
+            SavedLoginOutlivesRefusedReadsTests.RefuseFolder();
+            refused = true;
+        }, secondGameAskedFor: OpenOnce);
+        using SocketCommandInterface commands = SignedIn(account, library);
+        await StartRunAsync(commands, "works");
+        TextWriter originalOutput = Console.Out;
+        using var output = new StringWriter();
+        Console.SetOut(TextWriter.Synchronized(output));
+        try
+        {
+            await StartRunAsync(commands, "games", games);
+            await WaitForTheEndAsync(commands, "games").WaitAsync(TimeSpan.FromSeconds(20));
+        }
+        finally
+        {
+            Console.SetOut(originalOutput);
+            OpenOnce();
+            foreach (string game in games)
+            {
+                File.Delete(Path.Combine(AppConfig.TempDir, $"{game}-build-1"));
+            }
+        }
+
+        OperationPage ended = ((OwnedOperationCoordinator)PrivateField(commands, "_prefillOperation")).GetOperation("games", 0, 100)!;
+        Assert.Equal(["failed", "completed", "completed"], games.Select(game => ended.Items.Single(item => item.AppId == game).Result));
+        Assert.Contains(output.ToString().Split('\n'), line =>
+            line.Contains($"Download error for {games[0]}", StringComparison.Ordinal)
+            && line.Contains(AppConfig.ConfigDir, StringComparison.Ordinal));
+        Assert.Equal([$"{games[1]} access-of-game-renewed", $"{games[2]} access-of-game-renewed"], library.GamesAskedFor);
+        Assert.Equal(["game-saved"], epic.SentTokens);
+        // The run says that a game failed, and not that the login is lost.
+        Assert.Equal("failed", ended.Operation.State);
+        Assert.Null(ended.Operation.Reason);
+        Assert.True(IsActive(commands, "works"), "the other run ended");
+        await AssertSignedInAsync(commands);
+        Assert.Equal("game-renewed", SavedLoginOutlivesRefusedReadsTests.Load().OauthToken?.RefreshToken);
+    }
+
+    [Fact]
+    public async Task ARenewalALogInCouldNotSaveSignsTheNextLogInInAsync()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        using var epic = new RenewingEpic("login-renewed");
+        await FailToSaveTheRenewalAsync(LoadRunOut("login-saved", epic), epic);
+
+        // Checked before the log in, which would otherwise send the used token to Epic itself.
+        Assert.Equal("login-renewed", SavedLoginOutlivesRefusedReadsTests.Load().OauthToken?.RefreshToken);
+        await AssertTheLogInAsksNothingAsync();
+        Assert.Equal(["login-saved"], epic.SentTokens);
+    }
+
+    [Fact]
+    public async Task ALogOutForgetsARenewalThatCouldNotBeSavedAsync()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        using var epic = new RenewingEpic("logout-renewed");
+        await FailToSaveTheRenewalAsync(LoadRunOut("logout-saved", epic), epic);
+        using var commands = new SocketCommandInterface(0);
+
+        CommandResponse loggedOut = await DaemonCommandTests.SendAsync(commands, new CommandRequest { Id = "logout", Type = "logout" });
+
+        Assert.True(loggedOut.Success, loggedOut.Error);
+        Assert.Null(SavedLoginOutlivesRefusedReadsTests.Load().OauthToken);
+    }
+
+    [Fact]
+    public async Task TwoRenewalsThatCouldNotBeSavedLeaveTheNewestLoginAsync()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        using var epic = new RenewingEpic("twice-renewed", "twice-renewed-again");
+        await FailToSaveTheRenewalAsync(LoadRunOut("twice-saved", epic), epic);
+        await FailToSaveTheRenewalAsync(SavedLoginOutlivesRefusedReadsTests.Load(), epic);
+
+        Assert.Equal("twice-renewed-again", SavedLoginOutlivesRefusedReadsTests.Load().OauthToken?.RefreshToken);
+        Assert.Equal(["twice-saved", "twice-renewed"], epic.SentTokens);
+    }
+
+    [Fact]
+    public async Task ARefusedAccessTokenOfAnUnsavedRenewalIsNotUsedAgainAsync()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        using var epic = new RenewingEpic("refused-renewed");
+        await FailToSaveTheRenewalAsync(LoadRunOut("refused-saved", epic), epic);
+        UserAccountManager session = SavedLoginOutlivesRefusedReadsTests.Load();
+        Assert.False(session.OauthTokenIsExpired());
+
+        Exception? failure;
+        SavedLoginOutlivesRefusedReadsTests.RefuseFolder();
+        try
+        {
+            failure = Record.Exception(session.ExpireToken);
+        }
+        finally
+        {
+            SavedLoginOutlivesRefusedReadsTests.OpenFolder();
+        }
+
+        Assert.IsAssignableFrom<IOException>(failure);
+        UserAccountManager next = SavedLoginOutlivesRefusedReadsTests.Load();
+        Assert.Equal("refused-renewed", next.OauthToken?.RefreshToken);
+        Assert.True(next.OauthTokenIsExpired());
+    }
+
+    [Fact]
+    public async Task ALoginSavedAfterAnUnsavedRenewalCountsAsync()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        using var epic = new RenewingEpic("replaced-renewed", "replacing-login");
+        await FailToSaveTheRenewalAsync(LoadRunOut("replaced-saved", epic), epic);
+        UserAccountManager other = SavedLoginOutlivesRefusedReadsTests.Load();
+        DaemonCommandTests.SetField(other, "_client", new HttpClient(epic));
+        await other.ImportRefreshTokenAsync("handed-over");
+
+        Assert.Equal("replacing-login", SavedLoginOutlivesRefusedReadsTests.Load().OauthToken?.RefreshToken);
+        Assert.Equal("replacing-login", UserAccountManager.TryReadStoredToken().RefreshToken);
+    }
+
+    [Fact]
+    public async Task ALateUnsavedRenewalDoesNotReplaceTheLoginOfAnotherAccountAsync()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        using var epic = new RenewingEpic("other-account", "late-renewed", "other-account-renewed");
+        UserAccountManager first = LoadRunOut("late-saved", epic);
+        UserAccountManager second = SavedLoginOutlivesRefusedReadsTests.Load();
+        Assert.Equal("late-saved", second.OauthToken?.RefreshToken);
+        UserAccountManager third = SavedLoginOutlivesRefusedReadsTests.Load();
+        DaemonCommandTests.SetField(third, "_client", new HttpClient(epic));
+        await third.ImportRefreshTokenAsync("handed-over-late");
+
+        await FailToSaveTheRenewalAsync(first, epic);
+        UserAccountManager other = SavedLoginOutlivesRefusedReadsTests.Load();
+        Assert.Equal("other-account", other.OauthToken?.RefreshToken);
+
+        await FailToSaveTheRenewalAsync(other, epic);
+        Assert.Equal("other-account-renewed", SavedLoginOutlivesRefusedReadsTests.Load().OauthToken?.RefreshToken);
+        Assert.Equal(["handed-over-late", "late-saved", "other-account"], epic.SentTokens);
+    }
+
+    [Fact]
+    public async Task ARunCanceledWhileEpicAnswersKeepsTheNewTokenAsync()
+    {
+        using var epic = new RenewingEpic("run-renewed", "run-renewed-twice") { Held = true };
+        UserAccountManager account = LoadRunOut("run-saved", epic);
+        using SocketCommandInterface commands = SignedIn(account, epic);
+        await StartRunAsync(commands, "works");
+        await StartRunAsync(commands, "renews");
+        await epic.Asked.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        await CancelRunAsync(commands, "renews");
+        epic.Answer.TrySetResult();
+        await WaitForTheEndAsync(commands, "renews");
+        CommandResponse next = await DaemonCommandTests.SendAsync(commands, new CommandRequest { Id = "next", Type = "get-owned-games" });
+
+        Assert.Equal("canceled", RunState(commands, "renews"));
+        Assert.True(next.Success, next.Error);
+        Assert.Equal(["run-saved"], epic.SentTokens);
+        Assert.Equal("access-of-run-renewed", account.OauthToken.AccessToken);
+        Assert.Equal("run-renewed", UserAccountManager.TryReadStoredToken().RefreshToken);
+        Assert.True(IsActive(commands, "works"), "the other run ended");
+        await AssertSignedInAsync(commands);
+    }
+
+    [Fact]
+    public async Task ALogInCanceledWhileEpicAnswersSignsTheNextOneInAsync()
+    {
+        using var epic = new RenewingEpic("canceled-renewed") { Held = true };
+        UserAccountManager account = LoadRunOut("canceled-saved", epic);
+        using var cancellation = new CancellationTokenSource();
+
+        Task login = account.LoginAsync(cancellationToken: cancellation.Token);
+        await epic.Asked.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        cancellation.Cancel();
+        epic.Answer.TrySetResult();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => login.WaitAsync(TimeSpan.FromSeconds(10)));
+        account.OauthToken = null!;
+
+        // Checked before the log in, which would otherwise send the used token to Epic itself.
+        Assert.Equal("canceled-renewed", SavedLoginOutlivesRefusedReadsTests.Load().OauthToken?.RefreshToken);
+        await AssertTheLogInAsksNothingAsync();
+    }
+
+    [Fact]
+    public async Task ACanceledRunEndsWithinFiveSecondsWhenEpicDoesNotAnswerAsync()
+    {
+        using var epic = new RenewingEpic("silent-renewed") { Held = true };
+        UserAccountManager account = LoadRunOut("silent-saved", epic);
+        using SocketCommandInterface commands = SignedIn(account, epic);
+        await StartRunAsync(commands, "renews");
+        await epic.Asked.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        await CancelRunAsync(commands, "renews");
+        // Five seconds, and a slow machine on top.
+        await WaitForTheEndAsync(commands, "renews").WaitAsync(TimeSpan.FromSeconds(7));
+        epic.Answer.TrySetResult();
+        CommandResponse next = await DaemonCommandTests.SendAsync(commands, new CommandRequest { Id = "next", Type = "get-owned-games" })
+            .WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal("canceled", RunState(commands, "renews"));
+        Assert.True(next.Success, next.Error);
+        await AssertSignedInAsync(commands);
+    }
+
+    [Theory]
+    [InlineData("cancel-login")]
+    [InlineData("logout")]
+    public async Task ASignInEpicDoesNotAnswerCanBeEndedAndStartedAgainAsync(string command)
+    {
+        using var unused = new RenewingEpic("unanswered-renewed");
+        LoadRunOut("unanswered-saved", unused);
+        // The sign-in builds its own client. This listener takes its connection to Epic and never answers, so nothing
+        // leaves the machine.
+        using var proxy = new TcpListener(IPAddress.Loopback, 0);
+        proxy.Start();
+        IWebProxy originalProxy = HttpClient.DefaultProxy;
+        HttpClient.DefaultProxy = new WebProxy($"http://127.0.0.1:{((IPEndPoint)proxy.LocalEndpoint).Port}");
+        try
+        {
+            using var commands = new SocketCommandInterface(0);
+            CommandResponse started = await DaemonCommandTests.SendAsync(commands, new CommandRequest { Id = "login", Type = "login" });
+            Assert.True(started.Success, started.Error);
+            using TcpClient asked = await proxy.AcceptTcpClientAsync().WaitAsync(TimeSpan.FromSeconds(10));
+
+            CommandResponse ended = await DaemonCommandTests.SendAsync(commands, new CommandRequest { Id = "end", Type = command })
+                .WaitAsync(TimeSpan.FromSeconds(10));
+            CommandResponse next = await DaemonCommandTests.SendAsync(commands, new CommandRequest { Id = "next", Type = "login" });
+            await DaemonCommandTests.SendAsync(commands, new CommandRequest { Id = "cancel", Type = "cancel-login" });
+
+            Assert.True(ended.Success, ended.Error);
+            Assert.Equal("Login started - awaiting credentials", next.Message);
+        }
+        finally
+        {
+            HttpClient.DefaultProxy = originalProxy;
+            proxy.Stop();
+        }
+    }
+
+    [Fact]
+    public async Task ACancelBeforeTheRenewalIsSentSendsNothingAsync()
+    {
+        using var epic = new RenewingEpic("unsent-renewed");
+        LoadRunOut("unsent-saved", epic);
+        using var cancellation = new CancellationTokenSource();
+        using var output = new CancelingOutput(cancellation);
+        IAnsiConsole console = AnsiConsole.Create(new AnsiConsoleSettings
+        {
+            Ansi = AnsiSupport.No,
+            Interactive = InteractionSupport.No,
+            Out = new AnsiConsoleOutput(output)
+        });
+        UserAccountManager account = UserAccountManager.LoadFromFile(console, new RefusedSignInTests.AuthCodes());
+        DaemonCommandTests.SetField(account, "_client", new HttpClient(epic));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => account.LoginAsync(interactive: false, cancellation.Token).WaitAsync(TimeSpan.FromSeconds(10)));
+
+        Assert.True(cancellation.IsCancellationRequested);
+        Assert.Empty(epic.SentTokens);
+        Assert.Equal("unsent-saved", SavedLoginOutlivesRefusedReadsTests.Load().OauthToken?.RefreshToken);
+    }
+
+    [Fact]
+    public async Task ALogOutWhileEpicAnswersLeavesNoLoginAsync()
+    {
+        using var epic = new RenewingEpic("signed-out-renewed") { Held = true };
+        UserAccountManager account = LoadRunOut("signed-out-saved", epic);
+        using SocketCommandInterface commands = SignedIn(account, epic);
+        await StartRunAsync(commands, "renews");
+        await epic.Asked.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Task<CommandResponse> logOut = DaemonCommandTests.SendAsync(commands, new CommandRequest { Id = "logout", Type = "logout" });
+        await ConcurrentPrefillTests.WaitUntilAsync(() => RunState(commands, "renews") is "canceling" or "canceled");
+        epic.Answer.TrySetResult();
+        CommandResponse loggedOut = await logOut.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.True(loggedOut.Success, loggedOut.Error);
+        Assert.False(File.Exists(AccountPath), "the renewal saved its login after the log out");
+        Assert.Null(account.OauthToken);
+        Assert.Null(SavedLoginOutlivesRefusedReadsTests.Load().OauthToken);
+    }
+
+    // A saved login whose access has run out, in an account manager that asks the given service.
+    private static UserAccountManager LoadRunOut(string refreshToken, RenewingEpic epic)
+    {
+        File.WriteAllText(AccountPath, JsonSerializer.Serialize(new OauthToken
+        {
+            AccessToken = "access-of-" + refreshToken,
+            ExpiresAt = DateTime.UtcNow.AddHours(-1),
+            RefreshToken = refreshToken,
+            RefreshTokenExpiresAt = DateTime.UtcNow.AddDays(30)
+        }, SerializationContext.Default.OauthToken));
+        UserAccountManager account = SavedLoginOutlivesRefusedReadsTests.Load();
+        DaemonCommandTests.SetField(account, "_client", new HttpClient(epic));
+        return account;
+    }
+
+    // One log in whose answer cannot be saved. Its session then ends as Shutdown ends it.
+    private static async Task FailToSaveTheRenewalAsync(UserAccountManager account, RenewingEpic epic)
+    {
+        DaemonCommandTests.SetField(account, "_client", new HttpClient(epic));
+        account.OauthToken.ExpiresAt = DateTime.UtcNow.AddHours(-1);
+
+        Exception? failure = await SignInWithARefusedFolderAsync(account);
+
+        Assert.IsAssignableFrom<IOException>(failure);
+        account.OauthToken = null!;
+    }
+
+    private static async Task<Exception?> SignInWithARefusedFolderAsync(UserAccountManager account)
+    {
+        SavedLoginOutlivesRefusedReadsTests.RefuseFolder();
+        try
+        {
+            return await Record.ExceptionAsync(() => account.LoginAsync().WaitAsync(TimeSpan.FromSeconds(10)));
+        }
+        finally
+        {
+            SavedLoginOutlivesRefusedReadsTests.OpenFolder();
+        }
+    }
+
+    private static async Task AssertTheLogInAsksNothingAsync()
+    {
+        using var commands = new SocketCommandInterface(0);
+
+        CommandResponse started = await DaemonCommandTests.SendAsync(commands, new CommandRequest { Id = "login", Type = "login" });
+
+        Assert.True(started.Success, started.Error);
+        // A log in that asks for a code waits for it, and does not end.
+        await ((Task)PrivateField(commands, "_loginTask")).WaitAsync(TimeSpan.FromSeconds(10));
+        await AssertSignedInAsync(commands);
+    }
+
+    private static async Task AssertSignedInAsync(SocketCommandInterface commands)
+    {
+        CommandResponse status = await DaemonCommandTests.SendAsync(commands, new CommandRequest { Id = "status", Type = "status" });
+        Assert.True(Assert.IsType<StatusData>(status.Data).IsLoggedIn, "the container is signed out");
+    }
+
+    // A signed-in container. Its run "renews" asks for a client with a good login, and its run "games" prefills its
+    // games; every other run works until it ends.
+    private static SocketCommandInterface SignedIn(UserAccountManager account, HttpMessageHandler epic)
+    {
+        IAnsiConsole console = ConcurrentPrefillTests.CreateConsole();
+        var clients = new HttpClientFactory(console, account, epic);
+        EpicPrefillApi api = EpicApiAuthAndCatalogTests.CreateApi(epic, []);
+        var commands = new SocketCommandInterface(0, async (options, run, cancellationToken) =>
+        {
+            string id = run!.Progress.Snapshot.OperationId;
+            if (id == "games")
+            {
+                return await api.PrefillAsync(options, run, cancellationToken);
+            }
+            if (id == "renews")
+            {
+                using HttpClient client = await clients.GetHttpClientAsync(cancellationToken);
+            }
+            else
+            {
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            }
+            return new PrefillResult { Success = true };
+        });
+        object manager = PrivateField(api, "_epicManager");
+        DaemonCommandTests.SetField(manager, "_userAccountManager", account);
+        DaemonCommandTests.SetField(manager, "_httpClientFactory", clients);
+        DaemonCommandTests.SetField(manager, "_epicApi", new EpicGamesApi(console, clients));
+        DaemonCommandTests.SetField(manager, "_manifestHandler", new ManifestHandler(console, clients));
+        DaemonCommandTests.SetField(commands, "_api", api);
+        return commands;
+    }
+
+    // Without games, the run has one that is named like the run.
+    private static async Task StartRunAsync(SocketCommandInterface commands, string id, params string[] games)
+    {
+        CommandResponse started = await DaemonCommandTests.SendAsync(commands, new CommandRequest
+        {
+            Id = id,
+            Type = "prefill",
+            Parameters = new()
+            {
+                ["protocolVersion"] = "2",
+                ["daemonInstanceId"] = await InstanceAsync(commands),
+                ["appIds"] = JsonSerializer.Serialize(games.Length == 0 ? [id] : games)
+            }
+        });
+        Assert.True(started.Success, started.Error);
+    }
+
+    private static async Task CancelRunAsync(SocketCommandInterface commands, string id)
+    {
+        CommandResponse canceled = await DaemonCommandTests.SendAsync(commands, new CommandRequest
+        {
+            Id = "cancel-" + id,
+            Type = "cancel-prefill",
+            Parameters = new() { ["daemonInstanceId"] = await InstanceAsync(commands), ["operationId"] = id }
+        });
+        Assert.True(canceled.Success, canceled.Error);
+    }
+
+    private static async Task<string> InstanceAsync(SocketCommandInterface commands)
+    {
+        CommandResponse status = await DaemonCommandTests.SendAsync(commands, new CommandRequest { Id = "status", Type = "status" });
+        return Assert.IsType<StatusData>(status.Data).DaemonInstanceId!;
+    }
+
+    private static string RunState(SocketCommandInterface commands, string id)
+        => ((OwnedOperationCoordinator)PrivateField(commands, "_prefillOperation")).GetOperation(id)!.State;
+
+    private static bool IsActive(SocketCommandInterface commands, string id)
+        => ((OwnedOperationCoordinator)PrivateField(commands, "_prefillOperation")).GetActiveOperations().Any(run => run.OperationId == id);
+
+    private static async Task WaitForTheEndAsync(SocketCommandInterface commands, string id)
+    {
+        while (IsActive(commands, id))
+        {
+            await Task.Delay(10);
+        }
+    }
+
+    private static object PrivateField(object target, string name)
+        => target.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(target)!;
+
+    /// <summary>
+    /// Epic with an empty library. It answers each sign-in request with the next of the given refresh tokens, once it
+    /// may, and records the refresh token of each request.
+    /// </summary>
+    private sealed class RenewingEpic(params string[] refreshTokens)
+        : DelegatingHandler(new EpicApiAuthAndCatalogTests.EpicCatalogAndManifestHandler([], new Dictionary<string, string>()))
+    {
+        public bool Held { get; init; }
+
+        public TaskCompletionSource Asked { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public TaskCompletionSource Answer { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public List<string> SentTokens { get; } = new();
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.RequestUri!.Host != "account-public-service-prod03.ol.epicgames.com")
+            {
+                return await base.SendAsync(request, cancellationToken);
+            }
+
+            // Without the token: a request that arrives counts as sent, also when its caller canceled meanwhile.
+            string form = await request.Content!.ReadAsStringAsync(CancellationToken.None);
+            SentTokens.Add(QueryHelpers.ParseQuery(form).GetValueOrDefault("refresh_token").ToString());
+            Asked.TrySetResult();
+            if (Held)
+            {
+                await Answer.Task.WaitAsync(cancellationToken);
+            }
+
+            string refreshToken = refreshTokens[Math.Min(SentTokens.Count, refreshTokens.Length) - 1];
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(new OauthToken
+                {
+                    AccessToken = "access-of-" + refreshToken,
+                    ExpiresAt = DateTime.UtcNow.AddHours(8),
+                    RefreshToken = refreshToken,
+                    RefreshTokenExpiresAt = DateTime.UtcNow.AddDays(30)
+                }, SerializationContext.Default.OauthToken))
+            };
+        }
+    }
+
+    /// <summary>
+    /// Epic with a library of the given games. Each game holds one empty file, so a run completes it without a cache.
+    /// Records each game a download address was asked for, with the access token of the request.
+    /// </summary>
+    private sealed class EpicWithGames(string[] games, Action libraryRead, Action secondGameAskedFor)
+        : DelegatingHandler(new EpicApiAuthAndCatalogTests.EpicCatalogAndManifestHandler(
+            games.Select(game => new Asset { AppId = game, BuildVersion = "build-1", CatalogItemId = game, Namespace = "game" }).ToList(),
+            games.ToDictionary(game => game, game => $$$"""{"item":{"title":"{{{game}}}","keyImages":[]}}""")))
+    {
+        private int _described;
+
+        public List<string> GamesAskedFor { get; } = new();
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Uri address = request.RequestUri!;
+            if (address.Host == "cdn.test")
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """{"ManifestFileVersion":"015","ChunkHashList":{},"DataGroupList":{},"ChunkFilesizeList":{},"FileManifestList":[{"Filename":"unlock.txt","FileChunkParts":[]}]}""")
+                });
+            }
+            // The library is read once the last game was described.
+            if (address.Host.StartsWith("catalog-", StringComparison.Ordinal) && ++_described == games.Length)
+            {
+                libraryRead();
+            }
+            if (games.FirstOrDefault(game => address.AbsolutePath.Contains($"/app/{game}/", StringComparison.Ordinal)) is { } asked)
+            {
+                GamesAskedFor.Add($"{asked} {request.Headers.Authorization!.Parameter}");
+                if (asked == games[1])
+                {
+                    secondGameAskedFor();
+                }
+            }
+            return base.SendAsync(request, cancellationToken);
+        }
+    }
+
+    /// <summary>Cancels when the account manager says that it is about to ask for a renewal.</summary>
+    private sealed class CancelingOutput(CancellationTokenSource cancellation) : StringWriter
+    {
+        public override void Write(string? value)
+        {
+            base.Write(value);
+            if (value?.Contains("Requesting refresh", StringComparison.Ordinal) == true)
+            {
+                cancellation.Cancel();
+            }
+        }
     }
 }

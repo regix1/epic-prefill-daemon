@@ -17,6 +17,13 @@ namespace EpicPrefill.Handlers
         private OauthToken _token;
         private long _generation;
 
+        // Covers the login file and the field below together, for every account manager of the process.
+        private static readonly object StoreLock = new();
+
+        // A renewed login whose save failed, as the text for the file. Epic does not accept the refresh token still in
+        // the file again, so the next account manager that finds that token there continues with this login.
+        private static (string FileRefreshToken, string RefreshToken, string Json)? _unsavedRenewal;
+
         //TODO I'm not sure where this link comes from.  Can I possibly setup my own?
         private const string LoginUrl = "https://legendary.gl/epiclogin";
         private const string OauthHost = "account-public-service-prod03.ol.epicgames.com";
@@ -74,11 +81,22 @@ namespace EpicPrefill.Handlers
                     cancellationToken.ThrowIfCancellationRequested();
 
                     bool refreshTokenRefused = false;
+                    long generation;
+                    lock (_tokenLock) { generation = _generation; }
+                    string sentRefreshToken = null;
+                    OauthToken token = null;
                     try
                     {
-                        long generation;
-                        lock (_tokenLock) { generation = _generation; }
                         Dictionary<string, string> requestParams = await BuildRequestParamsAsync(interactive, cancellationToken);
+                        requestParams.TryGetValue("refresh_token", out sentRefreshToken);
+
+                        // Epic does not accept a refresh token twice, so the answer to a renewal that was sent must be
+                        // kept: a cancel gives it 5 more seconds. Not longer, because a log out and a cancel of the
+                        // sign-in wait 8 seconds for this method to end.
+                        using var renewalEnd = new CancellationTokenSource();
+                        using CancellationTokenRegistration callerCancel = cancellationToken.Register(() => renewalEnd.CancelAfter(TimeSpan.FromSeconds(5)));
+                        cancellationToken.ThrowIfCancellationRequested();
+                        CancellationToken requestToken = sentRefreshToken == null ? cancellationToken : renewalEnd.Token;
 
                         var authUri = new Uri($"https://{OauthHost}/account/api/oauth/token");
                         using var request = new HttpRequestMessage(HttpMethod.Post, authUri);
@@ -88,11 +106,11 @@ namespace EpicPrefill.Handlers
                         using var response = await _client.SendAsync(
                             request,
                             HttpCompletionOption.ResponseContentRead,
-                            cancellationToken);
+                            requestToken);
 
                         if (!response.IsSuccessStatusCode)
                         {
-                            var errorBody = await response.Content.ReadAsStringAsync(cancellationToken);
+                            string errorBody = await response.Content.ReadAsStringAsync(requestToken);
                             CheckForCorrectiveAction(errorBody);
                             // A 403 can also refuse the address, which a new code would not change, so the error code decides.
                             refreshTokenRefused = response.StatusCode == System.Net.HttpStatusCode.Forbidden && NamesRefusedRefreshToken(errorBody);
@@ -100,20 +118,13 @@ namespace EpicPrefill.Handlers
                             response.EnsureSuccessStatusCode();
                         }
 
-                        using var responseStream = await response.Content.ReadAsStreamAsync(cancellationToken);
-                        var token = await JsonSerializer.DeserializeAsync(
+                        using Stream responseStream = await response.Content.ReadAsStreamAsync(requestToken);
+                        token = await JsonSerializer.DeserializeAsync(
                             responseStream,
                             SerializationContext.Default.OauthToken,
-                            cancellationToken);
+                            requestToken);
 
                         if (token == null) { throw new EpicLoginException("auth-lost"); }
-
-                        lock (_tokenLock)
-                        {
-                            if (generation != _generation) { throw new EpicLoginException("Account changed during authentication."); }
-                            Save(token);
-                            _token = token;
-                        }
                     }
                     catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                     {
@@ -131,12 +142,28 @@ namespace EpicPrefill.Handlers
                             throw new EpicLoginException("auth-lost");
                         }
                         FileLogger.LogExceptionNoStackTrace("Epic token exchange failed", e);
-                        if (!interactive) { throw; }
                         // If the login failed due to a bad request then we'll clear out the existing token and try again
                         if (refreshTokenRefused || e is HttpRequestException { StatusCode: System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.Unauthorized })
                         {
                             OauthToken = null;
                         }
+                        // A renewal goes on after a cancel, so it can also fail after one.
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (!interactive) { throw; }
+                    }
+
+                    // Outside the catch above: a save that fails says nothing about the login, so no other code is asked for.
+                    if (token != null)
+                    {
+                        lock (_tokenLock)
+                        {
+                            if (generation != _generation) { throw new EpicLoginException("Account changed during authentication."); }
+                            // The refresh token of a renewal is spent, so the new login counts even when its save fails.
+                            if (sentRefreshToken != null) { _token = token; }
+                            Save(token, sentRefreshToken);
+                            _token = token;
+                        }
+                        if (sentRefreshToken != null) { cancellationToken.ThrowIfCancellationRequested(); }
                     }
 
                     retryCount++;
@@ -163,7 +190,11 @@ namespace EpicPrefill.Handlers
             {
                 if (_token == null) { return; }
                 _token.ExpiresAt = DateTime.UtcNow;
-                Save(_token);
+                lock (StoreLock)
+                {
+                    // When this save fails too, a login kept from an earlier failed save must also say that it expired.
+                    Save(_token, _unsavedRenewal?.RefreshToken == _token.RefreshToken ? _token.RefreshToken : null);
+                }
             }
         }
 
@@ -297,57 +328,105 @@ namespace EpicPrefill.Handlers
         public static UserAccountManager LoadFromFile(IAnsiConsole ansiConsole, IEpicAuthProvider authProvider)
         {
             var accountManager = new UserAccountManager(ansiConsole, authProvider);
-            string rawContent;
-            try
+            lock (StoreLock)
             {
-                rawContent = File.ReadAllText(AppConfig.AccountSettingsStorePath).Trim();
-            }
-            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
-            {
-                // Only a missing file means that no login is saved. Any other error is thrown, because the next
-                // sign-in would be saved over the login that could not be read.
-                return accountManager;
-            }
-
-            try
-            {
-                if (TokenStorageEncryption.IsEncrypted(rawContent))
-                {
-                    // Normal path: decrypt then deserialize
-                    string json = TokenStorageEncryption.Decrypt(rawContent);
-                    accountManager.OauthToken = JsonSerializer.Deserialize(json, SerializationContext.Default.OauthToken);
-                }
-                else
-                {
-                    // Migration path: file is legacy plaintext JSON — load it then immediately re-save encrypted
-                    ansiConsole.LogMarkupLine("Migrating account credentials to encrypted storage...");
-                    accountManager.OauthToken = JsonSerializer.Deserialize(rawContent, SerializationContext.Default.OauthToken);
-                    accountManager.Save();
-                }
-            }
-            catch (Exception ex) when (ex is CryptographicException or FormatException or JsonException)
-            {
-                // Store was encrypted under a key this container cannot reproduce
-                // (pre-key-file build, or lost key file), or a stopped write left it cut off or empty. Discard and
-                // start fresh - the user must log in again once; afterwards the key travels with the volume.
-                ansiConsole.LogMarkupLine(LightYellow("Stored credentials could not be decrypted; discarded stale token store, please log in again."));
+                string rawContent;
                 try
                 {
-                    File.Delete(AppConfig.AccountSettingsStorePath);
+                    rawContent = File.ReadAllText(AppConfig.AccountSettingsStorePath).Trim();
                 }
-                catch (Exception)
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
                 {
-                    // Deletion is best-effort; a fresh Save() overwrites it anyway.
+                    // Only a missing file means that no login is saved. Any other error is thrown, because the next
+                    // sign-in would be saved over the login that could not be read.
+                    return accountManager;
+                }
+                catch (Exception ex)
+                {
+                    throw new LoginFileUnreadableException(ex);
+                }
+
+                try
+                {
+                    if (TokenStorageEncryption.IsEncrypted(rawContent))
+                    {
+                        // Normal path: decrypt then deserialize
+                        string json;
+                        try
+                        {
+                            json = TokenStorageEncryption.Decrypt(rawContent);
+                        }
+                        catch (Exception ex) when (ex is not (CryptographicException or FormatException))
+                        {
+                            // The key file could not be read, which says nothing about the login.
+                            throw new LoginFileUnreadableException(ex);
+                        }
+                        accountManager.OauthToken = JsonSerializer.Deserialize(json, SerializationContext.Default.OauthToken);
+                    }
+                    else
+                    {
+                        // Migration path: file is legacy plaintext JSON — load it then immediately re-save encrypted
+                        ansiConsole.LogMarkupLine("Migrating account credentials to encrypted storage...");
+                        accountManager.OauthToken = JsonSerializer.Deserialize(rawContent, SerializationContext.Default.OauthToken);
+                        accountManager.Save(accountManager.OauthToken);
+                    }
+                }
+                catch (Exception ex) when (ex is CryptographicException or FormatException or JsonException)
+                {
+                    // Store was encrypted under a key this container cannot reproduce
+                    // (pre-key-file build, or lost key file), or a stopped write left it cut off or empty. Discard and
+                    // start fresh - the user must log in again once; afterwards the key travels with the volume.
+                    ansiConsole.LogMarkupLine(LightYellow("Stored credentials could not be decrypted; discarded stale token store, please log in again."));
+                    try
+                    {
+                        File.Delete(AppConfig.AccountSettingsStorePath);
+                    }
+                    catch (Exception)
+                    {
+                        // Deletion is best-effort; a fresh Save() overwrites it anyway.
+                    }
+                }
+
+                // Any other token in the file belongs to a login that was saved later, and no file means signed out.
+                if (_unsavedRenewal is { } renewal && renewal.FileRefreshToken == accountManager.OauthToken?.RefreshToken)
+                {
+                    accountManager.OauthToken = JsonSerializer.Deserialize(renewal.Json, SerializationContext.Default.OauthToken);
                 }
             }
 
             return accountManager;
         }
 
-        private void Save(OauthToken token = null)
+        /// <param name="token">The login to save.</param>
+        /// <param name="sentRefreshToken">
+        /// The refresh token this login was renewed with, which the file still holds when the save fails. Null for a login
+        /// that is no renewal: only a renewed login is kept for the next account manager.
+        /// </param>
+        private void Save(OauthToken token, string sentRefreshToken = null)
         {
-            if (_save != null) { _save(token ?? OauthToken); return; }
-            var json = JsonSerializer.Serialize(token ?? OauthToken, SerializationContext.Default.OauthToken);
+            if (_save != null) { _save(token); return; }
+            string json = JsonSerializer.Serialize(token, SerializationContext.Default.OauthToken);
+            lock (StoreLock)
+            {
+                try
+                {
+                    WriteStore(json);
+                }
+                catch when (sentRefreshToken != null)
+                {
+                    // The token sent was itself never saved when an earlier save failed too; the file holds the one before.
+                    string fileRefreshToken = _unsavedRenewal is { } earlier && earlier.RefreshToken == sentRefreshToken
+                        ? earlier.FileRefreshToken
+                        : sentRefreshToken;
+                    _unsavedRenewal = (fileRefreshToken, token.RefreshToken, json);
+                    throw;
+                }
+                _unsavedRenewal = null;
+            }
+        }
+
+        private static void WriteStore(string json)
+        {
             var encrypted = TokenStorageEncryption.Encrypt(json);
             var temporary = AppConfig.AccountSettingsStorePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try

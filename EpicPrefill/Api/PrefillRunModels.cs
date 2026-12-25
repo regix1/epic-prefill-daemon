@@ -52,10 +52,10 @@ public class ProgressEvent : SocketEvent<PrefillProgressUpdate>
 
 public class AuthStateEvent : SocketEvent<AuthStateData>
 {
-    public AuthStateEvent(string state, string? message = null, string? displayName = null, string? errorCode = null)
+    public AuthStateEvent(string state, string? message = null, string? displayName = null, string? errorCode = null, string? reasonCode = null)
     {
         Type = "auth-state";
-        Data = new AuthStateData { State = state, Message = message, DisplayName = displayName, ErrorCode = errorCode };
+        Data = new AuthStateData { State = state, Message = message, DisplayName = displayName, ErrorCode = errorCode, ReasonCode = reasonCode };
     }
 }
 
@@ -308,4 +308,6 @@ public class AuthStateData
     public string? Message { get; init; }
     public string? DisplayName { get; init; }
     public string? ErrorCode { get; init; }
+    /// <summary>Why the sign-in failed, when the client can act on it. Left out in every other case.</summary>
+    public string? ReasonCode { get; init; }
 }

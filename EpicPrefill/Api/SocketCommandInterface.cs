@@ -409,7 +409,8 @@ public sealed class SocketCommandInterface : IDisposable
                     }
                     CleanupApiInstance();
                 }
-                await BroadcastStatusAsync("awaiting-login", $"Login failed: {ex.Message}", errorCode: "login-failed");
+                await BroadcastStatusAsync("awaiting-login", $"Login failed: {ex.Message}", errorCode: "login-failed",
+                    reasonCode: ex is LoginFileUnreadableException ? LoginFileUnreadableException.ReasonCode : null);
             }
             finally
             {
@@ -612,7 +613,8 @@ public sealed class SocketCommandInterface : IDisposable
                     }
                     CleanupApiInstance();
                 }
-                await BroadcastStatusAsync("awaiting-login", $"Login failed: {ex.Message}", errorCode: "login-failed");
+                await BroadcastStatusAsync("awaiting-login", $"Login failed: {ex.Message}", errorCode: "login-failed",
+                    reasonCode: ex is LoginFileUnreadableException ? LoginFileUnreadableException.ReasonCode : null);
             }
             finally
             {
@@ -1353,9 +1355,9 @@ public sealed class SocketCommandInterface : IDisposable
         }
     }
 
-    private async Task BroadcastStatusAsync(string status, string message, string? displayName = null, string? errorCode = null)
+    private async Task BroadcastStatusAsync(string status, string message, string? displayName = null, string? errorCode = null, string? reasonCode = null)
     {
-        var statusEvent = new AuthStateEvent(status, message, displayName, errorCode);
+        var statusEvent = new AuthStateEvent(status, message, displayName, errorCode, reasonCode);
         await _socketServer.BroadcastAuthStateAsync(statusEvent);
     }
 

@@ -2,6 +2,7 @@ using EpicPrefill.Handlers;
 using EpicPrefill.Models;
 using EpicPrefill.Api;
 using LancachePrefill.Common;
+using Spectre.Console;
 
 namespace EpicPrefill.Test;
 
@@ -220,5 +221,65 @@ public sealed class CacheCommitTests
             Assert.Single(directory.GetFiles());
         }
         finally { directory.Delete(true); }
+    }
+
+    [Theory]
+    [InlineData("{\"existing\":[\"1\"")]
+    [InlineData("null")]
+    [InlineData("")]
+    public void ADamagedListIsEmptyNamedOnceAndReplacedByAGoodOne(string content)
+    {
+        DirectoryInfo directory = Directory.CreateTempSubdirectory("epic-damaged-list-");
+        try
+        {
+            string path = Path.Combine(directory.FullName, "success.json");
+            File.WriteAllText(path, content);
+            using var output = new StringWriter();
+            IAnsiConsole console = AnsiConsole.Create(new AnsiConsoleSettings
+            {
+                Ansi = AnsiSupport.No,
+                Interactive = InteractionSupport.No,
+                Out = new AnsiConsoleOutput(output)
+            });
+            console.Profile.Width = 1000;
+            var app = new AppInfo { AppId = "existing", BuildVersion = "1" };
+
+            var handler = new AppInfoHandler(console, path, (source, target) => File.Move(source, target, true));
+
+            Assert.Null(handler.AppIsUpToDate(app));
+            Assert.True(handler.MarkDownloadAsSuccessful(app));
+            Assert.Equal(2, output.ToString().Split(path).Length);
+            Assert.True(new AppInfoHandler(console, path, (source, target) => File.Move(source, target, true)).AppIsUpToDate(app));
+            Assert.Single(directory.GetFiles());
+        }
+        finally { directory.Delete(true); }
+    }
+
+    // The folder is a link to itself, as in SavedLoginOutlivesRefusedReadsTests: every open below it is refused.
+    [Fact]
+    public void AListInARefusedFolderFailsWithTheReasonAndAMissingOneIsEmpty()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        DirectoryInfo directory = Directory.CreateTempSubdirectory("epic-refused-list-");
+        string folder = Path.Combine(directory.FullName, "refused");
+        Directory.CreateSymbolicLink(folder, folder);
+        try
+        {
+            AppInfoHandler Open(string path) => new(ConcurrentPrefillTests.CreateConsole(), path, (source, target) => File.Move(source, target, true));
+            var app = new AppInfo { AppId = "existing", BuildVersion = "1" };
+
+            IOException refused = Assert.ThrowsAny<IOException>(() => Open(Path.Combine(folder, "success.json")));
+
+            Assert.False(refused is FileNotFoundException or DirectoryNotFoundException);
+            Assert.Contains(folder, refused.Message, StringComparison.Ordinal);
+            Assert.Null(Open(Path.Combine(directory.FullName, "success.json")).AppIsUpToDate(app));
+            Assert.Null(Open(Path.Combine(directory.FullName, "missing", "success.json")).AppIsUpToDate(app));
+        }
+        finally
+        {
+            File.Delete(folder);
+            directory.Delete(true);
+        }
     }
 }

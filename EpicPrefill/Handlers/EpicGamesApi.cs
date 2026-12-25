@@ -165,8 +165,16 @@
                     // behind - deserializes to null. Starting from an empty dictionary rebuilds it on this
                     // run, instead of throwing on every call forever because the file is only ever rewritten
                     // after a successful load. [16]
-                    metadataDictionary = JsonSerializer.Deserialize(allText, SerializationContext.Default.DictionaryStringAppMetadataResponse)
-                                         ?? new Dictionary<string, AppMetadataResponse>();
+                    try
+                    {
+                        metadataDictionary = JsonSerializer.Deserialize(allText, SerializationContext.Default.DictionaryStringAppMetadataResponse)
+                                             ?? new Dictionary<string, AppMetadataResponse>();
+                    }
+                    catch (JsonException e)
+                    {
+                        // Epic has every detail in the file, so a damaged one is asked for again and written anew.
+                        FileLogger.LogExceptionNoStackTrace("Reading the app metadata cache", e);
+                    }
                 }
 
                 // Determine which apps don't already have their metadata loaded. A cache entry written
@@ -214,8 +222,8 @@
                             }
 
                             // Epic answers with no usable entry for some catalog items, so there is nothing
-                            // to record for this app. [15]
-                            if (metadata == null)
+                            // to record for this app. [15] An entry without a title is no usable one either.
+                            if (string.IsNullOrWhiteSpace(metadata?.Title))
                             {
                                 progressTask.Increment(1);
                                 continue;
@@ -287,9 +295,9 @@
         }
 
         /// <summary>
-        /// An app needs its metadata (re-)requested when it isn't cached at all, or when the cached
-        /// entry has no artwork - which is what every entry written before artwork support existed
-        /// looks like once deserialized. Pulled out of <see cref="LoadAppMetadataAsync"/> so the
+        /// An app needs its metadata (re-)requested when it isn't cached at all, when the cached entry has
+        /// no title, or when it has no artwork - which is what every entry written before artwork support
+        /// existed looks like once deserialized. Pulled out of <see cref="LoadAppMetadataAsync"/> so the
         /// cache-miss rule can be tested without a disk or a network call.
         /// </summary>
         internal static IEnumerable<Asset> GetAppsMissingMetadata(
@@ -298,7 +306,8 @@
         {
             // A null cached entry counts as a miss too - that is what an older build wrote whenever Epic
             // answered with no usable metadata for an app. [16]
-            return apps.Where(app => !cachedMetadata.TryGetValue(app.AppId, out var cached) || cached?.KeyImages == null);
+            return apps.Where(app => !cachedMetadata.TryGetValue(app.AppId, out AppMetadataResponse cached)
+                || cached?.KeyImages == null || string.IsNullOrWhiteSpace(cached.Title));
         }
 
         /// <summary>

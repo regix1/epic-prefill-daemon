@@ -9,7 +9,8 @@
         private readonly Action<string, string> _commit;
 
         //TODO document
-        private Dictionary<string, HashSet<string>> _previouslyDownloadedApps = new Dictionary<string, HashSet<string>>();
+        private Dictionary<string, HashSet<string>> _previouslyDownloadedApps;
+        private bool _damageLogged;
 
         public AppInfoHandler(IAnsiConsole ansiConsole)
             : this(ansiConsole, AppConfig.SuccessfullyDownloadedAppsPath, (source, target) => File.Move(source, target, true))
@@ -21,21 +22,47 @@
             _path = Path.GetFullPath(path);
             _commit = commit;
             _ansiConsole = ansiConsole;
-            if (File.Exists(_path))
+            _previouslyDownloadedApps = Read();
+        }
+
+        // Only a missing file means that nothing was downloaded. Any other error of the read is thrown, because an empty
+        // list would be saved over the one that could not be read.
+        private Dictionary<string, HashSet<string>> Read()
+        {
+            string fileContents;
+            try
             {
-                var fileContents = File.ReadAllText(_path);
-                _previouslyDownloadedApps = JsonSerializer.Deserialize(fileContents, SerializationContext.Default.DictionaryStringHashSetString);
+                fileContents = File.ReadAllText(_path);
             }
+            catch (Exception missing) when (missing is FileNotFoundException or DirectoryNotFoundException)
+            {
+                return new Dictionary<string, HashSet<string>>();
+            }
+
+            Dictionary<string, HashSet<string>> downloaded = null;
+            try
+            {
+                downloaded = JsonSerializer.Deserialize(fileContents, SerializationContext.Default.DictionaryStringHashSetString);
+            }
+            catch (JsonException)
+            {
+                // Logged below, like a file that holds only "null".
+            }
+            if (downloaded != null) return downloaded;
+            // The first finished game reads the same damaged file once more before it writes a good one.
+            if (!_damageLogged)
+            {
+                _ansiConsole.LogMarkupLine($"The list of downloaded games is damaged and counts as empty: {_path.EscapeMarkup()}");
+            }
+            _damageLogged = true;
+            return new Dictionary<string, HashSet<string>>();
         }
 
         public bool MarkDownloadAsSuccessful(AppInfo appInfo, PrefillRun run = null, long totalBytes = 0)
         {
             lock (Gates.GetOrAdd(_path, _ => new object()))
             {
-                var merged = File.Exists(_path)
-                    ? JsonSerializer.Deserialize(File.ReadAllText(_path), SerializationContext.Default.DictionaryStringHashSetString)
-                    : new Dictionary<string, HashSet<string>>();
-                merged ??= new Dictionary<string, HashSet<string>>();
+                Dictionary<string, HashSet<string>> merged = Read();
                 if (!merged.TryGetValue(appInfo.AppId, out var versions))
                 {
                     versions = new HashSet<string>();
@@ -45,7 +72,11 @@
                 var temporary = _path + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 try
                 {
-                    File.WriteAllText(temporary, JsonSerializer.Serialize(merged, SerializationContext.Default.DictionaryStringHashSetString));
+                    using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    {
+                        JsonSerializer.Serialize(stream, merged, SerializationContext.Default.DictionaryStringHashSetString);
+                        stream.Flush(true);
+                    }
                     void Commit()
                     {
                         _commit(temporary, _path);

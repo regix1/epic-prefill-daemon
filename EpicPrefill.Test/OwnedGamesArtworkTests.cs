@@ -2,9 +2,11 @@ using System.Text.Json;
 using EpicPrefill.Api;
 using EpicPrefill.Handlers;
 using EpicPrefill.Models.ApiResponses;
+using EpicPrefill.Settings;
 
 namespace EpicPrefill.Test
 {
+    [Collection("ProcessEnvironment")]
     public sealed class OwnedGamesArtworkTests
     {
         private static Asset App(string appId) => new Asset { AppId = appId, BuildVersion = "1", CatalogItemId = "cat", Namespace = "ns" };
@@ -106,6 +108,90 @@ namespace EpicPrefill.Test
             var missing = EpicGamesApi.GetAppsMissingMetadata(apps, loaded ?? new Dictionary<string, AppMetadataResponse>()).ToList();
 
             Assert.Single(missing);
+        }
+
+        [Theory]
+        [InlineData(null)]
+        [InlineData("")]
+        public void AStoredGameWithoutTitle_IsTreatedAsMissing(string? title)
+        {
+            var apps = new List<Asset> { App("a") };
+            var cache = new Dictionary<string, AppMetadataResponse>
+            {
+                ["a"] = new AppMetadataResponse { Title = title!, KeyImages = new List<KeyImage>() }
+            };
+
+            List<Asset> missing = EpicGamesApi.GetAppsMissingMetadata(apps, cache).ToList();
+
+            Assert.Equal("a", Assert.Single(missing).AppId);
+        }
+
+        [Fact]
+        public async Task AStoredGameWithoutTitle_IsAskedForAgainAndReplacedAsync()
+        {
+            Dictionary<string, AppMetadataResponse> stored = await LoadLibraryAsync(
+                """{"untitled":{"title":null,"keyImages":[]}}""",
+                """{"item":{"title":"Game A","keyImages":[]}}""",
+                "Game A");
+
+            Assert.Equal("Game A", stored["untitled"].Title);
+        }
+
+        [Fact]
+        public async Task AnAnswerWithoutTitle_IsNotStoredAsync()
+        {
+            Dictionary<string, AppMetadataResponse> stored = await LoadLibraryAsync(
+                "{}",
+                """{"item":{"keyImages":[]}}""",
+                "");
+
+            Assert.False(stored.ContainsKey("untitled"));
+        }
+
+        [Theory]
+        [InlineData("{\"untitled\":{\"title\":\"Game")]
+        [InlineData("")]
+        public async Task ADamagedFileOfGameDetails_IsWrittenAnewAsync(string damaged)
+        {
+            Dictionary<string, AppMetadataResponse> stored = await LoadLibraryAsync(
+                damaged,
+                """{"item":{"title":"Game A","keyImages":[]}}""",
+                "Game A");
+
+            Assert.Equal("Game A", stored["untitled"].Title);
+        }
+
+        // Reads a library of one game with the given file of stored details and the given answer of Epic, checks the name
+        // the game has then, and returns the details the file holds afterwards.
+        private static async Task<Dictionary<string, AppMetadataResponse>> LoadLibraryAsync(string file, string answer, string name)
+        {
+            string path = Path.Combine(AppConfig.TempDir, "metadataCache.json");
+            bool saved = File.Exists(path);
+            if (saved)
+            {
+                File.Move(path, path + ".original", overwrite: true);
+            }
+            try
+            {
+                await File.WriteAllTextAsync(path, file);
+                using var epic = new EpicApiAuthAndCatalogTests.EpicCatalogAndManifestHandler(
+                    [App("untitled")], new Dictionary<string, string> { ["cat"] = answer });
+                using EpicPrefillApi api = EpicApiAuthAndCatalogTests.CreateApi(epic, []);
+
+                List<OwnedGame> games = await api.GetOwnedGamesAsync().WaitAsync(TimeSpan.FromSeconds(20));
+
+                Assert.Equal(name, Assert.Single(games).Name);
+                return JsonSerializer.Deserialize(await File.ReadAllTextAsync(path),
+                    SerializationContext.Default.DictionaryStringAppMetadataResponse)!;
+            }
+            finally
+            {
+                File.Delete(path);
+                if (saved)
+                {
+                    File.Move(path + ".original", path);
+                }
+            }
         }
 
         [Fact]
