@@ -273,6 +273,69 @@ public sealed class PrefillRunTests
         Assert.True((await Send(commands, Start("later", status.DaemonInstanceId!, "later"))).RequiresLogin);
     }
 
+    // A read can find the account refused after a prefill passed its own check of the sign-in and before its run starts.
+    [Fact]
+    public async Task ARunThatStartsAfterTheAccountWasRefusedSendsNothing()
+    {
+        int calls = 0;
+        TextWriter originalOut = Console.Out;
+        using var output = new StringWriter();
+        Console.SetOut(output);
+        try
+        {
+            using var commands = new SocketCommandInterface(0, (_, _, _) =>
+            {
+                Interlocked.Increment(ref calls);
+                return Task.FromResult(new PrefillResult { Success = true });
+            });
+            Func<IReadOnlyList<CachedAppInput>, CancellationToken, DateTimeOffset?, int?, Task<CacheStatusResult>> refuse =
+                (_, _, _, _) => throw new EpicLoginException("auth-lost");
+            DaemonCommandTests.SetField(commands, "_checkCacheStatus", refuse);
+            StatusData status = Assert.IsType<StatusData>((await Send(commands, "status")).Data);
+            const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Instance;
+            var owner = (OwnedOperationCoordinator)typeof(SocketCommandInterface).GetField("_prefillOperation", flags)!.GetValue(commands)!;
+            object admissionLock = typeof(OwnedOperationCoordinator).GetField("_sync", flags)!.GetValue(owner)!;
+            var runs = (System.Collections.IDictionary)typeof(SocketCommandInterface).GetField("_runs", flags)!.GetValue(commands)!;
+            using var holding = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim();
+            Task holder = Task.Factory.StartNew(() =>
+            {
+                lock (admissionLock) { holding.Set(); release.Wait(); }
+            }, TaskCreationOptions.LongRunning);
+            Task<CommandResponse> start;
+            try
+            {
+                Assert.True(holding.Wait(TimeSpan.FromSeconds(5)));
+                start = Task.Run(() => Send(commands, Start("late", status.DaemonInstanceId!, "a")));
+                await Task.Delay(500);
+                CommandResponse read = await Send(commands, new CommandRequest
+                {
+                    Id = "read",
+                    Type = "check-cache-status",
+                    Parameters = new() { ["cachedApps"] = "[]" }
+                }).WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal("auth-lost", read.ErrorCode);
+            }
+            finally
+            {
+                release.Set();
+                await holder;
+            }
+
+            CommandResponse accepted = await start.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(accepted.Success, accepted.Error);
+            await ConcurrentPrefillTests.WaitUntilAsync(() => owner.GetActiveOperations().Count == 0);
+            RunSnapshot ended = owner.GetOperation("late")!;
+            Assert.Equal("failed", ended.State);
+            Assert.Equal("auth-lost", ended.Reason);
+            Assert.Equal(0, calls);
+            Assert.Empty(runs);
+            // The start request is the first thing a listed run sends, and with no cache listening it logs a warning.
+            Assert.DoesNotContain("start request for run late;", output.ToString(), StringComparison.Ordinal);
+        }
+        finally { Console.SetOut(originalOut); }
+    }
+
     [Fact]
     public async Task ExplicitEmptySelectionAndWrongInstanceDoNotDispatch()
     {

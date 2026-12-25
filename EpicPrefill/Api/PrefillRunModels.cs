@@ -246,6 +246,9 @@ public class StatusData
     public IReadOnlyList<RunSnapshot> ActiveOperations { get; init; } = Array.Empty<RunSnapshot>();
     public IReadOnlyList<RunSnapshot> RecentOperations { get; init; } = Array.Empty<RunSnapshot>();
     public bool IsLoggedIn { get; init; }
+
+    /// <summary>True while a login started by <c>login</c> or <c>provide-auto-login</c> has not ended.</summary>
+    public bool IsLoggingIn { get; init; }
     public bool IsInitialized { get; init; }
     public bool IsPrefilling { get; init; }
 

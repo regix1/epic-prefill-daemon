@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Sockets;
 using System.Reflection;
 using System.Text.Json;
 using EpicPrefill.Api;
@@ -61,8 +62,7 @@ public sealed class RefusedSignInTests : IDisposable
             }
         });
         Assert.True(start.Success, start.Error);
-        OwnedOperationCoordinator owner = (OwnedOperationCoordinator)typeof(SocketCommandInterface)
-            .GetField("_prefillOperation", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(commands)!;
+        OwnedOperationCoordinator owner = (OwnedOperationCoordinator)PrivateField(commands, "_prefillOperation");
         await ConcurrentPrefillTests.WaitUntilAsync(() => owner.GetActiveOperations().Count == 0);
         Assert.Equal("auth-lost", owner.GetOperation("run")!.Reason);
 
@@ -202,6 +202,129 @@ public sealed class RefusedSignInTests : IDisposable
         Assert.Equal(rejected, failed.Message.Contains("rejected", StringComparison.Ordinal));
         Assert.Equal(!rejected, failed.Message.Contains(((int)answer).ToString(System.Globalization.CultureInfo.InvariantCulture), StringComparison.Ordinal));
     }
+
+    // A client takes a message about the refused account that follows the new sign-in's first message as the end of
+    // that sign-in.
+    [Theory]
+    [InlineData("login", "credential-challenge")]
+    [InlineData("provide-auto-login", "auth-state")]
+    public async Task ALogInDuringTheRefusalMessageStartsOnceTheMessageIsOut(string command, string firstMessage)
+    {
+        File.Delete(AccountPath);
+        string? originalSecret = Environment.GetEnvironmentVariable("PREFILL_SOCKET_SECRET");
+        Environment.SetEnvironmentVariable("PREFILL_SOCKET_SECRET", null);
+        using var commands = new SocketCommandInterface(0, (_, _, _, _) => throw new EpicLoginException("auth-lost"));
+        DaemonCommandTests.SetField(commands, "_loginWithRefreshToken", (Func<string, CancellationToken, Task>)((_, _) => Task.CompletedTask));
+        try
+        {
+            await commands.StartAsync();
+            object server = PrivateField(commands, "_socketServer");
+            int port = ((IPEndPoint)((Socket)PrivateField(server, "_listener")).LocalEndPoint!).Port;
+            var clients = (System.Collections.IDictionary)PrivateField(server, "_clients");
+            using var heldClient = new TcpClient();
+            await heldClient.ConnectAsync(IPAddress.Loopback, port);
+            await ConcurrentPrefillTests.WaitUntilAsync(() => clients.Count == 1);
+            object connected = clients.Values.Cast<object>().Single();
+            var sendLock = (SemaphoreSlim)connected.GetType().GetProperty("SendLock")!.GetValue(connected)!;
+            using var otherClient = new TcpClient();
+            await otherClient.ConnectAsync(IPAddress.Loopback, port);
+            await ConcurrentPrefillTests.WaitUntilAsync(() => clients.Count == 2);
+
+            // Holding one client's send lock keeps the message going out after the other client has it. Released well
+            // inside the 4 s send deadline, which would close the held client.
+            await sendLock.WaitAsync();
+            bool held = true;
+            try
+            {
+                Task<CommandResponse> read = SendAsync(commands, new CommandRequest
+                {
+                    Id = "read",
+                    Type = "check-cache-status",
+                    Parameters = new() { ["cachedApps"] = "[]" }
+                });
+                using (JsonDocument refusal = await CacheStatusTests.ReadJsonFrameAsync(otherClient.GetStream()).WaitAsync(TimeSpan.FromSeconds(2)))
+                {
+                    Assert.Equal("auth-required", refusal.RootElement.GetProperty("data").GetProperty("state").GetString());
+                }
+                CommandRequest request = command == "login"
+                    ? new CommandRequest { Id = "sign-in", Type = command }
+                    : await AutoLoginProtocolTests.SavedLoginRequestAsync(commands);
+
+                Task<CommandResponse> signIn = SendAsync(commands, request);
+                Task<JsonDocument> next = CacheStatusTests.ReadJsonFrameAsync(otherClient.GetStream());
+                await Task.Delay(300);
+                bool startedEarly = signIn.IsCompleted || next.IsCompleted;
+                sendLock.Release();
+                held = false;
+
+                Assert.False(startedEarly, "The sign-in started before the message about the refused account reached every client.");
+                Assert.Equal("auth-lost", (await read.WaitAsync(TimeSpan.FromSeconds(5))).ErrorCode);
+                CommandResponse started = await signIn.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.True(started.Success, started.Error);
+                using JsonDocument heldFirst = await CacheStatusTests.ReadJsonFrameAsync(heldClient.GetStream()).WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal("auth-required", heldFirst.RootElement.GetProperty("data").GetProperty("state").GetString());
+                using JsonDocument heldNext = await CacheStatusTests.ReadJsonFrameAsync(heldClient.GetStream()).WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(firstMessage, heldNext.RootElement.GetProperty("type").GetString());
+                using JsonDocument otherNext = await next.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(firstMessage, otherNext.RootElement.GetProperty("type").GetString());
+                if (command == "provide-auto-login")
+                {
+                    Assert.Equal("logged-in", heldNext.RootElement.GetProperty("data").GetProperty("state").GetString());
+                }
+            }
+            finally
+            {
+                if (held) { sendLock.Release(); }
+            }
+            await SendAsync(commands, new CommandRequest { Id = "cancel", Type = "cancel-login" });
+        }
+        finally
+        {
+            await commands.StopAsync();
+            Environment.SetEnvironmentVariable("PREFILL_SOCKET_SECRET", originalSecret);
+        }
+    }
+
+    [Theory]
+    [InlineData("login")]
+    [InlineData("provide-auto-login")]
+    public async Task StatusSaysWhetherASignInRuns(string command)
+    {
+        File.Delete(AccountPath);
+        var signIn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var commands = new SocketCommandInterface(0, (_, _) => signIn.Task);
+        Assert.False(await SaysASignInRunsAsync(commands));
+
+        CommandResponse started = await SendAsync(commands, command == "login"
+            ? new CommandRequest { Id = "sign-in", Type = command }
+            : await AutoLoginProtocolTests.SavedLoginRequestAsync(commands));
+        Assert.True(started.Success, started.Error);
+        Assert.True(await SaysASignInRunsAsync(commands));
+
+        if (command == "login")
+        {
+            // With no saved account the sign-in waits for a code until it is canceled.
+            await SendAsync(commands, new CommandRequest { Id = "cancel", Type = "cancel-login" });
+        }
+        else
+        {
+            signIn.SetException(new EpicLoginException("Saved login rejected by Epic"));
+            await ConcurrentPrefillTests.WaitUntilAsync(() => ((Task)PrivateField(commands, "_loginTask")).IsCompleted);
+        }
+        Assert.False(await SaysASignInRunsAsync(commands));
+    }
+
+    private static async Task<bool> SaysASignInRunsAsync(SocketCommandInterface commands)
+    {
+        CommandResponse answer = await SendAsync(commands, new CommandRequest { Id = "status", Type = "status" });
+        string json = JsonSerializer.Serialize(answer, DaemonSerializationContext.Default.CommandResponse);
+        using JsonDocument status = JsonDocument.Parse(json);
+        Assert.True(status.RootElement.GetProperty("data").TryGetProperty("isLoggingIn", out JsonElement value), json);
+        return value.GetBoolean();
+    }
+
+    private static object PrivateField(object target, string name)
+        => target.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(target)!;
 
     internal static OauthToken SavedToken(DateTime expiresAt) => new()
     {

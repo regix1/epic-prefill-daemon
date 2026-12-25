@@ -1,5 +1,4 @@
 using System.Reflection;
-using System.Text.Json;
 using EpicPrefill.Api;
 using EpicPrefill.Handlers;
 using EpicPrefill.Models.ApiResponses;
@@ -94,25 +93,8 @@ namespace EpicPrefill.Test
                 await release.Task;
                 File.WriteAllText(_accountPath, "{}");
             });
-            CommandResponse challenge = await DaemonCommandTests.SendAsync(commands,
-                new CommandRequest { Id = "challenge", Type = "get-auto-login-challenge" });
-            EncryptedCredentialResponse saved = AutoLoginProtocolTests.Encrypt(
-                Assert.IsType<CredentialChallenge>(challenge.Data),
-                JsonSerializer.Serialize(new RefreshTokenLogin { RefreshToken = "saved-refresh-token" },
-                    DaemonSerializationContext.Default.RefreshTokenLogin));
-            CommandResponse login = await DaemonCommandTests.SendAsync(commands, new CommandRequest
-            {
-                Id = "login",
-                Type = "provide-auto-login",
-                Parameters = new Dictionary<string, string>
-                {
-                    ["challengeId"] = saved.ChallengeId,
-                    ["clientPublicKey"] = saved.ClientPublicKey,
-                    ["encryptedCredential"] = saved.EncryptedCredential,
-                    ["nonce"] = saved.Nonce,
-                    ["tag"] = saved.Tag
-                }
-            });
+            CommandResponse login = await DaemonCommandTests.SendAsync(
+                commands, await AutoLoginProtocolTests.SavedLoginRequestAsync(commands));
             Assert.True(login.Success, login.Error);
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
 

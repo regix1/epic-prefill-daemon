@@ -50,7 +50,7 @@ public sealed class DaemonAdapterTests
             await first.ConnectAsync(IPAddress.Loopback, port);
             var stream = first.GetStream();
             await WriteCommandAsync(stream, new CommandRequest { Id = "status", Type = "status" });
-            using var status = await ReadJsonFrameAsync(stream).WaitAsync(TimeSpan.FromSeconds(5));
+            using var status = await CacheStatusTests.ReadJsonFrameAsync(stream).WaitAsync(TimeSpan.FromSeconds(5));
             var instance = status.RootElement.GetProperty("data").GetProperty("daemonInstanceId").GetString()!;
             foreach (var id in new[] { "one", "two", "three" })
             {
@@ -65,7 +65,7 @@ public sealed class DaemonAdapterTests
                         ["appIds"] = JsonSerializer.Serialize(new[] { id })
                     }
                 });
-                using var ack = await ReadJsonFrameAsync(stream).WaitAsync(TimeSpan.FromSeconds(5));
+                using var ack = await CacheStatusTests.ReadJsonFrameAsync(stream).WaitAsync(TimeSpan.FromSeconds(5));
                 Assert.Equal(id, ack.RootElement.GetProperty("data").GetProperty("runId").GetString());
             }
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -74,7 +74,7 @@ public sealed class DaemonAdapterTests
             await second.ConnectAsync(IPAddress.Loopback, port);
             stream = second.GetStream();
             await WriteCommandAsync(stream, new CommandRequest { Id = "reconnected", Type = "status" });
-            using var recovered = await ReadJsonFrameAsync(stream).WaitAsync(TimeSpan.FromSeconds(5));
+            using var recovered = await CacheStatusTests.ReadJsonFrameAsync(stream).WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Equal(3, recovered.RootElement.GetProperty("data").GetProperty("activeOperations").GetArrayLength());
             await WriteCommandAsync(stream, new CommandRequest
             {
@@ -87,7 +87,7 @@ public sealed class DaemonAdapterTests
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             while (!receivedAck || !receivedTerminal)
             {
-                using var frame = await ReadJsonFrameAsync(stream).WaitAsync(timeout.Token);
+                using var frame = await CacheStatusTests.ReadJsonFrameAsync(stream).WaitAsync(timeout.Token);
                 var root = frame.RootElement;
                 if (root.TryGetProperty("id", out var id))
                 {
@@ -158,7 +158,7 @@ public sealed class DaemonAdapterTests
             await client.ConnectAsync(IPAddress.Loopback, port);
             var stream = client.GetStream();
             await WriteCommandAsync(stream, new CommandRequest { Id = "status", Type = "status" });
-            using var status = await ReadJsonFrameAsync(stream).WaitAsync(TimeSpan.FromSeconds(5));
+            using var status = await CacheStatusTests.ReadJsonFrameAsync(stream).WaitAsync(TimeSpan.FromSeconds(5));
             var instance = status.RootElement.GetProperty("data").GetProperty("daemonInstanceId").GetString()!;
             foreach (var type in new[] { "cancel-prefill", "get-operation" })
             {
@@ -207,7 +207,7 @@ public sealed class DaemonAdapterTests
             await client.ConnectAsync(IPAddress.Loopback, port);
             var stream = client.GetStream();
             await WriteCommandAsync(stream, new CommandRequest { Id = "status", Type = "status" });
-            using var status = await ReadJsonFrameAsync(stream).WaitAsync(TimeSpan.FromSeconds(5));
+            using var status = await CacheStatusTests.ReadJsonFrameAsync(stream).WaitAsync(TimeSpan.FromSeconds(5));
             var instance = status.RootElement.GetProperty("data").GetProperty("daemonInstanceId").GetString()!;
             holder = Task.Factory.StartNew(() =>
             {
@@ -258,7 +258,7 @@ public sealed class DaemonAdapterTests
             await client.ConnectAsync(IPAddress.Loopback, port);
             var stream = client.GetStream();
             await WriteCommandAsync(stream, new CommandRequest { Id = "status", Type = "status" });
-            using var status = await ReadJsonFrameAsync(stream).WaitAsync(TimeSpan.FromSeconds(5));
+            using var status = await CacheStatusTests.ReadJsonFrameAsync(stream).WaitAsync(TimeSpan.FromSeconds(5));
             var instance = status.RootElement.GetProperty("data").GetProperty("daemonInstanceId").GetString()!;
             await WriteCommandAsync(stream, new CommandRequest
             {
@@ -275,7 +275,7 @@ public sealed class DaemonAdapterTests
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             while (reason == null)
             {
-                using var frame = await ReadJsonFrameAsync(stream).WaitAsync(timeout.Token);
+                using var frame = await CacheStatusTests.ReadJsonFrameAsync(stream).WaitAsync(timeout.Token);
                 var root = frame.RootElement;
                 if (!root.TryGetProperty("type", out var type) || type.GetString() != "progress") { continue; }
                 var progress = root.GetProperty("data");
@@ -461,7 +461,7 @@ public sealed class DaemonAdapterTests
 
             new SocketCommandInterface.SocketProgress { SocketServer = server }.OnError("failure");
 
-            using var frame = await ReadJsonFrameAsync(stream).WaitAsync(TimeSpan.FromSeconds(5));
+            using var frame = await CacheStatusTests.ReadJsonFrameAsync(stream).WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Equal("progress", frame.RootElement.GetProperty("type").GetString());
             Assert.Equal("failed", frame.RootElement.GetProperty("data").GetProperty("state").GetString());
         }
@@ -499,7 +499,7 @@ public sealed class DaemonAdapterTests
     {
         while (true)
         {
-            using JsonDocument frame = await ReadJsonFrameAsync(stream);
+            using JsonDocument frame = await CacheStatusTests.ReadJsonFrameAsync(stream);
             // An event, such as a run's progress, can arrive before the answer. Only events carry a type.
             if (frame.RootElement.TryGetProperty("type", out _))
             {
@@ -509,14 +509,5 @@ public sealed class DaemonAdapterTests
             return frame.RootElement.Deserialize(DaemonSerializationContext.Default.CommandResponse)
                 ?? throw new InvalidOperationException("Response frame was empty.");
         }
-    }
-
-    private static async Task<JsonDocument> ReadJsonFrameAsync(NetworkStream stream)
-    {
-        var lengthBytes = new byte[4];
-        await stream.ReadExactlyAsync(lengthBytes);
-        var payload = new byte[BitConverter.ToInt32(lengthBytes, 0)];
-        await stream.ReadExactlyAsync(payload);
-        return JsonDocument.Parse(payload);
     }
 }

@@ -108,9 +108,10 @@ namespace EpicPrefill.Handlers
         // Key material lives NEXT TO the account file on the persistent /app/Config volume,
         // so it survives container recreation (hostname does not).
         //
-        // Creation is exclusive (FileMode.CreateNew) so two containers racing on the same shared
-        // volume can never both "win" and last-writer-wins each other's key - the loser instead reads
-        // back whatever the winner wrote. A corrupt (non-Base64), wrong-length, or missing key file is
+        // Creation is exclusive (FileMode.CreateNew), and broken content is replaced through a handle no
+        // other process shares, so two containers racing on the same shared volume can never both "win"
+        // and last-writer-wins each other's key - the loser instead reads back whatever the winner
+        // wrote. A corrupt (non-Base64), wrong-length, or missing key file is
         // regenerated rather than thrown on; any account file it previously protected becomes
         // undecryptable, which the guarded Decrypt call sites discard. A key file that exists but cannot
         // be read is left alone, and the read error is thrown.
@@ -124,25 +125,28 @@ namespace EpicPrefill.Handlers
                 return existing;
             }
 
-            // Either missing, or present-but-invalid (corrupt/wrong-length/torn write). In the invalid
-            // case, clear it first so the exclusive create below isn't permanently blocked by known-bad
-            // content - safe because we already established that content is unusable to any reader. A file
-            // that was missing a moment ago and exists now is another container's new key, and stays.
-            if (broken)
-            {
-                try { File.Delete(keyPath); } catch { /* another writer may already be replacing it */ }
-            }
-
             var key = new byte[KeySize];
             RandomNumberGenerator.Fill(key);
 
+            // Present-but-invalid (corrupt/wrong-length/torn write). The file is not deleted: by now it can
+            // hold the key another container just wrote.
+            if (broken)
+            {
+                byte[]? replaced = TryReplaceBrokenKeyFile(keyPath, key);
+                if (replaced != null)
+                {
+                    return replaced;
+                }
+            }
+
+            // A file that was missing a moment ago and exists now is another container's new key, and stays.
             if (TryCreateKeyFileExclusive(keyPath, key))
             {
                 return key;
             }
 
-            // Lost the exclusive-create race to another process/container sharing this volume (or the
-            // file appeared between our initial read attempt and here). Defer to whatever the winner
+            // Lost the race to another process/container sharing this volume: it holds the broken file, or its
+            // file appeared between our initial read attempt and here. Defer to whatever the winner
             // wrote so every writer converges on ONE key instead of last-writer-wins; a brief
             // write-in-progress window is covered by a few short retries before giving up.
             CryptographicOperations.ZeroMemory(key);
@@ -181,15 +185,11 @@ namespace EpicPrefill.Handlers
                 broken = false;
                 try
                 {
-                    byte[] key = System.Convert.FromBase64String(File.ReadAllText(keyPath).Trim());
-                    if (key.Length == KeySize)
+                    byte[]? key = ParseKey(File.ReadAllText(keyPath));
+                    if (key != null)
                     {
                         return key;
                     }
-                    broken = true;
-                }
-                catch (FormatException)
-                {
                     broken = true;
                 }
                 catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
@@ -209,6 +209,58 @@ namespace EpicPrefill.Handlers
             }
         }
 
+        /// <summary>Returns the key in <paramref name="content"/>, or null when it is broken.</summary>
+        private static byte[]? ParseKey(string content)
+        {
+            try
+            {
+                byte[] key = System.Convert.FromBase64String(content.Trim());
+                return key.Length == KeySize ? key : null;
+            }
+            catch (FormatException)
+            {
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Replaces a broken key file through one handle that no other process shares, and returns the key the
+        /// file then holds: <paramref name="key"/>, or the one another container wrote since the file was read.
+        /// Returns null when the file cannot be opened that way, because another container is using it, it may
+        /// not be written, or a log out deleted it. A write that fails leaves broken content for the next caller.
+        /// </summary>
+        private static byte[]? TryReplaceBrokenKeyFile(string keyPath, byte[] key)
+        {
+            FileStream? stream = TryOpenKeyFileExclusive(keyPath, FileMode.Open);
+            if (stream == null)
+            {
+                return null;
+            }
+
+            using (stream)
+            {
+                using var reader = new StreamReader(stream, leaveOpen: true);
+                byte[]? winner = ParseKey(reader.ReadToEnd());
+                if (winner != null)
+                {
+                    return winner;
+                }
+                stream.Position = 0;
+                WriteKey(stream, key);
+            }
+
+            SetRestrictivePermissions(keyPath);
+            return key;
+        }
+
+        private static void WriteKey(FileStream stream, byte[] key)
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(System.Convert.ToBase64String(key));
+            stream.Write(bytes, 0, bytes.Length);
+            stream.SetLength(bytes.Length);
+            stream.Flush(true);
+        }
+
         /// <summary>
         /// Atomically creates the key file exclusively (fails if it already exists), so a partial
         /// write is never visible to another reader: either the whole file is created with its full
@@ -217,7 +269,7 @@ namespace EpicPrefill.Handlers
         /// </summary>
         private static bool TryCreateKeyFileExclusive(string keyPath, byte[] key)
         {
-            var stream = TryOpenKeyFileExclusive(keyPath);
+            FileStream? stream = TryOpenKeyFileExclusive(keyPath, FileMode.CreateNew);
             if (stream == null)
             {
                 // Another writer already created the file first (or it appeared between our initial
@@ -230,9 +282,7 @@ namespace EpicPrefill.Handlers
             {
                 using (stream)
                 {
-                    var bytes = Encoding.UTF8.GetBytes(System.Convert.ToBase64String(key));
-                    stream.Write(bytes, 0, bytes.Length);
-                    stream.Flush(true);
+                    WriteKey(stream, key);
                 }
             }
             catch
@@ -248,14 +298,19 @@ namespace EpicPrefill.Handlers
             return true;
         }
 
-        private static FileStream? TryOpenKeyFileExclusive(string keyPath)
+        private static FileStream? TryOpenKeyFileExclusive(string keyPath, FileMode mode)
         {
             try
             {
-                return new FileStream(keyPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                return new FileStream(keyPath, mode, FileAccess.ReadWrite, FileShare.None);
             }
             catch (IOException)
             {
+                return null;
+            }
+            catch (UnauthorizedAccessException) when (mode == FileMode.Open)
+            {
+                // A broken file this container may read but not write.
                 return null;
             }
         }

@@ -143,31 +143,8 @@ public sealed class CancelLoginKeepsAccountStoreTests : IDisposable
 
     private static async Task StartAutoLoginAsync(SocketCommandInterface commands)
     {
-        CommandResponse challengeReply = await DaemonCommandTests.SendAsync(
-            commands,
-            new CommandRequest { Id = "challenge", Type = "get-auto-login-challenge" });
-        Assert.True(challengeReply.Success, challengeReply.Error);
-        CredentialChallenge challenge = Assert.IsType<CredentialChallenge>(challengeReply.Data);
-        string serialized = JsonSerializer.Serialize(
-            new RefreshTokenLogin { RefreshToken = "saved-refresh-token" },
-            DaemonSerializationContext.Default.RefreshTokenLogin);
-        EncryptedCredentialResponse encrypted = AutoLoginProtocolTests.Encrypt(challenge, serialized);
-
         CommandResponse loginReply = await DaemonCommandTests.SendAsync(
-            commands,
-            new CommandRequest
-            {
-                Id = "auto-login",
-                Type = "provide-auto-login",
-                Parameters = new Dictionary<string, string>
-                {
-                    ["challengeId"] = encrypted.ChallengeId,
-                    ["clientPublicKey"] = encrypted.ClientPublicKey,
-                    ["encryptedCredential"] = encrypted.EncryptedCredential,
-                    ["nonce"] = encrypted.Nonce,
-                    ["tag"] = encrypted.Tag
-                }
-            });
+            commands, await AutoLoginProtocolTests.SavedLoginRequestAsync(commands));
         Assert.True(loginReply.Success, loginReply.Error);
     }
 

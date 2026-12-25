@@ -649,7 +649,7 @@ public sealed class CacheStatusTests
         await stream.FlushAsync();
     }
 
-    private static async Task<JsonDocument> ReadJsonFrameAsync(NetworkStream stream)
+    internal static async Task<JsonDocument> ReadJsonFrameAsync(NetworkStream stream)
     {
         var lengthBytes = new byte[4];
         await stream.ReadExactlyAsync(lengthBytes);
