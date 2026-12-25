@@ -64,6 +64,9 @@
                             "The download cannot start until the manifest arrives, so check that the cache and its upstream CDN are reachable.");
                     }
 
+                    // A manifest that cannot be read, or names no chunks, is not kept: the next run asks for it again.
+                    BuildDownloadQueue(responseAsBytes, manifestDownloadUrl);
+
                     // Cache to disk
                     var temporary = cachedFileName + "." + Guid.NewGuid().ToString("N") + ".tmp";
                     try
@@ -101,24 +104,39 @@
             _ansiConsole.StatusSpinner().Start("Parsing download manifest", ctx =>
             {
                 var timer = Stopwatch.StartNew();
-
-                // For whatever reason, EGS manifests are in two different formats : JSON + Binary.
-                // We will determine which format is used, and parse it appropriately
-                if (rawManifestBytes[0] == '{')
-                {
-                    // Deserialize JSON Manifest
-                    JsonManifest manifest = JsonSerializer.Deserialize(rawManifestBytes, SerializationContext.Default.JsonManifest);
-                    chunkDownloadQueue = BuildDownloadQueue(manifest, manifestDownloadUrl);
-                }
-                else
-                {
-                    // Otherwise Manifest is in a binary format
-                    BinaryManifest manifest = BinaryManifest.Parse(rawManifestBytes, manifestDownloadUrl);
-                    chunkDownloadQueue = BuildDownloadQueue(manifest);
-                }
-
+                chunkDownloadQueue = BuildDownloadQueue(rawManifestBytes, manifestDownloadUrl);
                 _ansiConsole.LogMarkupVerbose("Parsed manifest + built download queue", timer);
             });
+            return chunkDownloadQueue;
+        }
+
+        private List<QueuedRequest> BuildDownloadQueue(byte[] rawManifestBytes, ManifestUrl manifestDownloadUrl)
+        {
+            // For whatever reason, EGS manifests are in two different formats : JSON + Binary.
+            // We will determine which format is used, and parse it appropriately
+            List<QueuedRequest> chunkDownloadQueue;
+            bool onlyEmptyFiles;
+            if (rawManifestBytes[0] == '{')
+            {
+                // Deserialize JSON Manifest
+                JsonManifest manifest = JsonSerializer.Deserialize(rawManifestBytes, SerializationContext.Default.JsonManifest);
+                chunkDownloadQueue = BuildDownloadQueue(manifest, manifestDownloadUrl);
+                onlyEmptyFiles = chunkDownloadQueue.Count == 0
+                    && JsonSerializer.Deserialize(rawManifestBytes, SerializationContext.Default.JsonManifestFiles).OnlyEmptyFiles;
+            }
+            else
+            {
+                // Otherwise Manifest is in a binary format
+                BinaryManifest manifest = BinaryManifest.Parse(rawManifestBytes, manifestDownloadUrl);
+                chunkDownloadQueue = BuildDownloadQueue(manifest);
+                onlyEmptyFiles = manifest.OnlyEmptyFiles;
+            }
+
+            // Files that are all empty need no chunks, so nothing is missing.  Any other manifest without chunks is no game.
+            if (chunkDownloadQueue.Count == 0 && !onlyEmptyFiles)
+            {
+                throw new ManifestException("The manifest names no chunks to download.");
+            }
             return chunkDownloadQueue;
         }
 

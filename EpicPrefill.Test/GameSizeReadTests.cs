@@ -87,7 +87,7 @@ public sealed class GameSizeReadTests
     }
 
     // Answers each game's manifest request with its own entries, or with 503 for a null, and serves a manifest of 1024 bytes.
-    private sealed class ManifestEntriesHandler(IReadOnlyDictionary<string, string?> entriesByAppId)
+    internal sealed class ManifestEntriesHandler(IReadOnlyDictionary<string, string?> entriesByAppId)
         : DelegatingHandler(new EpicApiAuthAndCatalogTests.EpicCatalogAndManifestHandler(
             entriesByAppId.Keys.Select(appId => new Asset
             {

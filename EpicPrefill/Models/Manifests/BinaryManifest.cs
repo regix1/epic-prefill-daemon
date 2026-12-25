@@ -7,6 +7,11 @@ namespace EpicPrefill.Models.Manifests
         public Dictionary<string, CdnChunk> ChunkDataLookup;
         public ManifestUrl Url { get; private init; }
 
+        /// <summary>
+        /// True when the manifest has no chunks because every file it names is empty.
+        /// </summary>
+        public bool OnlyEmptyFiles { get; private set; }
+
         public static BinaryManifest Parse(byte[] manifestBytes, ManifestUrl url)
         {
             var manifest = new BinaryManifest
@@ -29,7 +34,8 @@ namespace EpicPrefill.Models.Manifests
 
             manifest.ChunkDataLookup = ParseChunkDataList(br);
 
-            // Not reading FileManifest section, as well as the CustomFields section, as we don't use any of the data in those sections
+            // The FileManifest section is only read to tell why there are no chunks.  The CustomFields section is never used.
+            manifest.OnlyEmptyFiles = manifest.ChunkDataLookup.Count == 0 && ReadOnlyEmptyFiles(br);
             return manifest;
         }
 
@@ -75,6 +81,31 @@ namespace EpicPrefill.Models.Manifests
                 throw new ManifestException("Error while decompressing manifest.  Computed hash does not match expected hash!");
             }
             return decompressedPayload;
+        }
+
+        private static bool ReadOnlyEmptyFiles(BinaryReader br)
+        {
+            // The section's size in bytes, and its version
+            br.ReadBytes(5);
+            int count = br.ReadInt32();
+
+            // The name of every file, then the link target of every file.  A negative length counts UTF-16 characters.
+            for (int i = 0; i < count * 2; i++)
+            {
+                int length = br.ReadInt32();
+                br.ReadBytes(length < 0 ? length * -2 : length);
+            }
+
+            // The SHA1 hash of every file's content
+            byte[] emptyHash = Array.Empty<byte>().ComputeSha1Hash();
+            for (int i = 0; i < count; i++)
+            {
+                if (!br.ReadBytes(20).SequenceEqual(emptyHash))
+                {
+                    return false;
+                }
+            }
+            return count > 0;
         }
 
         private static Dictionary<string, CdnChunk> ParseChunkDataList(BinaryReader br)

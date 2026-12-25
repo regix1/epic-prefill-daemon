@@ -36,8 +36,7 @@ public sealed class FullDiskTests
     [Fact]
     public async Task AManifestThatCannotBeSavedIsStillUsedAsync()
     {
-        // The handler answers a manifest address with its empty asset list.
-        using var answers = new EpicApiAuthAndCatalogTests.EpicCatalogAndManifestHandler([], new Dictionary<string, string>());
+        using var answers = new GameSizeReadTests.ManifestEntriesHandler(new Dictionary<string, string?>());
         var clients = new HttpClientFactory(ConcurrentPrefillTests.CreateConsole(), EpicManifestCancellationTests.CreateAccountManager(), answers);
         var manifests = new ManifestHandler(ConcurrentPrefillTests.CreateConsole(), clients);
         AppInfo app = EpicManifestCancellationTests.CreateApp();
@@ -47,9 +46,10 @@ public sealed class FullDiskTests
         {
             byte[]? manifest = null;
             Exception? failure = await Record.ExceptionAsync(async () => manifest = await manifests
-                .DownloadManifestAsync(app, EpicManifestCancellationTests.CreateManifestUrl()).WaitAsync(TimeSpan.FromSeconds(20)));
+                .DownloadManifestAsync(app, new ManifestUrl { ManifestDownloadUrl = "https://cdn.test/Builds/game.manifest", queryParams = [] })
+                .WaitAsync(TimeSpan.FromSeconds(20)));
 
-            Assert.True(failure is null && manifest is { Length: 2 },
+            Assert.True(failure is null && manifest is { Length: > 0 },
                 $"the manifest arrived, but its copy could not be saved and the game was not prefilled: {failure?.GetType().Name}: {failure?.Message}");
         }
         finally
