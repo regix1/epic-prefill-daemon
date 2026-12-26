@@ -1321,7 +1321,8 @@ public sealed class SocketCommandInterface : IDisposable
     /// touching any of the shared fields, since a newer login/logout cycle may already own them.
     /// After a logout it also erases the account store: <see cref="Handlers.UserAccountManager.LoginAsync"/> and
     /// <c>ImportRefreshTokenAsync</c> save before the generation check runs, so a login that raced past the logout
-    /// can still have written a token. A cancel keeps the files, so the next login needs no new code.
+    /// can still have written a token. A cancel keeps the files, so the next login needs no new code. A sign-in that
+    /// began after the logout keeps them too: they are its own by now.
     /// </summary>
     private void DisposeOrphanedApi(EpicPrefillApi api, long loginGeneration)
     {
@@ -1332,10 +1333,14 @@ public sealed class SocketCommandInterface : IDisposable
         }
         catch { /* ignore cleanup errors for a discarded orphan */ }
 
-        if (Interlocked.Read(ref _logoutGeneration) > loginGeneration)
+        lock (_loginLock)
         {
-            try { EraseAccountStore(); }
-            catch (Exception ex) { _progress.OnLog(LogLevel.Warning, $"Could not remove account credentials from disk: {ex.Message}"); }
+            long logoutGeneration = Interlocked.Read(ref _logoutGeneration);
+            if (logoutGeneration > loginGeneration && logoutGeneration == Interlocked.Read(ref _loginGeneration))
+            {
+                try { EraseAccountStore(); }
+                catch (Exception ex) { _progress.OnLog(LogLevel.Warning, $"Could not remove account credentials from disk: {ex.Message}"); }
+            }
         }
     }
 
