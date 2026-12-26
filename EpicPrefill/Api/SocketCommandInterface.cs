@@ -1,8 +1,5 @@
 #nullable enable
 
-using System.Text.Json;
-using System.Threading;
-
 namespace EpicPrefill.Api;
 
 /// <summary>
@@ -29,6 +26,9 @@ public sealed class SocketCommandInterface : IDisposable
     private Task? _loginTask;
     private volatile bool _isLoggedIn;
     private volatile bool _isLoggingIn;
+    // Why the last sign-in failed, until the next one starts. Written under _loginLock before _isLoggingIn changes, so a
+    // status that says no sign-in runs also has the reason.
+    private string? _signInFailure;
     private bool _disposed;
     private int _authLost;
 
@@ -345,6 +345,7 @@ public sealed class SocketCommandInterface : IDisposable
         lock (_loginLock)
         {
             _progress.OnLog(LogLevel.Info, "Starting secure login process via socket...");
+            _signInFailure = null;
             _isLoggingIn = true;
 
             _loginCts?.Dispose();
@@ -400,6 +401,7 @@ public sealed class SocketCommandInterface : IDisposable
             catch (Exception ex)
             {
                 _progress.OnLog(LogLevel.Error, $"Login failed: {ex.Message}");
+                string? signInFailure = ex is LoginFileUnreadableException ? LoginFileUnreadableException.ReasonCode : null;
                 lock (_loginLock)
                 {
                     if (loginGeneration != Interlocked.Read(ref _loginGeneration))
@@ -407,10 +409,11 @@ public sealed class SocketCommandInterface : IDisposable
                         DisposeOrphanedApi(api, loginGeneration);
                         return;
                     }
+                    _signInFailure = signInFailure;
                     CleanupApiInstance();
                 }
                 await BroadcastStatusAsync("awaiting-login", $"Login failed: {ex.Message}", errorCode: "login-failed",
-                    reasonCode: ex is LoginFileUnreadableException ? LoginFileUnreadableException.ReasonCode : null);
+                    reasonCode: signInFailure);
             }
             finally
             {
@@ -546,6 +549,7 @@ public sealed class SocketCommandInterface : IDisposable
         lock (_loginLock)
         {
             _progress.OnLog(LogLevel.Info, "Starting headless (auto) login via socket...");
+            _signInFailure = null;
             _isLoggingIn = true;
 
             _loginCts?.Dispose();
@@ -604,6 +608,7 @@ public sealed class SocketCommandInterface : IDisposable
             catch (Exception ex)
             {
                 _progress.OnLog(LogLevel.Error, $"Headless login failed: {ex.Message}");
+                string? signInFailure = ex is LoginFileUnreadableException ? LoginFileUnreadableException.ReasonCode : null;
                 lock (_loginLock)
                 {
                     if (loginGeneration != Interlocked.Read(ref _loginGeneration))
@@ -611,10 +616,11 @@ public sealed class SocketCommandInterface : IDisposable
                         DisposeOrphanedApi(api, loginGeneration);
                         return;
                     }
+                    _signInFailure = signInFailure;
                     CleanupApiInstance();
                 }
                 await BroadcastStatusAsync("awaiting-login", $"Login failed: {ex.Message}", errorCode: "login-failed",
-                    reasonCode: ex is LoginFileUnreadableException ? LoginFileUnreadableException.ReasonCode : null);
+                    reasonCode: signInFailure);
             }
             finally
             {
@@ -872,6 +878,7 @@ public sealed class SocketCommandInterface : IDisposable
                 // Read before IsLoggedIn: a login that succeeds sets _isLoggedIn before it clears _isLoggingIn, so a
                 // reply never says neither while a login is succeeding.
                 IsLoggingIn = _isLoggingIn,
+                SignInFailure = _signInFailure,
                 IsLoggedIn = _isLoggedIn,
                 IsInitialized = _api?.IsInitialized ?? false,
                 IsPrefilling = _prefillOperation.IsRunning,

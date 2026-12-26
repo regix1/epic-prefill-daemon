@@ -1,6 +1,5 @@
 using System.Reflection;
 using EpicPrefill.Api;
-using Xunit;
 
 namespace EpicPrefill.Test
 {

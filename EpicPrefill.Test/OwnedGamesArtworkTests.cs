@@ -2,7 +2,6 @@ using System.Text.Json;
 using EpicPrefill.Api;
 using EpicPrefill.Handlers;
 using EpicPrefill.Models.ApiResponses;
-using EpicPrefill.Settings;
 
 namespace EpicPrefill.Test
 {
@@ -165,33 +164,17 @@ namespace EpicPrefill.Test
         // the game has then, and returns the details the file holds afterwards.
         private static async Task<Dictionary<string, AppMetadataResponse>> LoadLibraryAsync(string file, string answer, string name)
         {
-            string path = Path.Combine(AppConfig.TempDir, "metadataCache.json");
-            bool saved = File.Exists(path);
-            if (saved)
-            {
-                File.Move(path, path + ".original", overwrite: true);
-            }
-            try
-            {
-                await File.WriteAllTextAsync(path, file);
-                using var epic = new EpicApiAuthAndCatalogTests.EpicCatalogAndManifestHandler(
-                    [App("untitled")], new Dictionary<string, string> { ["cat"] = answer });
-                using EpicPrefillApi api = EpicApiAuthAndCatalogTests.CreateApi(epic, []);
+            using var details = new GameDetailsFileAside();
+            await File.WriteAllTextAsync(details.FilePath, file);
+            using var epic = new EpicApiAuthAndCatalogTests.EpicCatalogAndManifestHandler(
+                [App("untitled")], new Dictionary<string, string> { ["cat"] = answer });
+            using EpicPrefillApi api = EpicApiAuthAndCatalogTests.CreateApi(epic, []);
 
-                List<OwnedGame> games = await api.GetOwnedGamesAsync().WaitAsync(TimeSpan.FromSeconds(20));
+            List<OwnedGame> games = await api.GetOwnedGamesAsync().WaitAsync(TimeSpan.FromSeconds(20));
 
-                Assert.Equal(name, Assert.Single(games).Name);
-                return JsonSerializer.Deserialize(await File.ReadAllTextAsync(path),
-                    SerializationContext.Default.DictionaryStringAppMetadataResponse)!;
-            }
-            finally
-            {
-                File.Delete(path);
-                if (saved)
-                {
-                    File.Move(path + ".original", path);
-                }
-            }
+            Assert.Equal(name, Assert.Single(games).Name);
+            return JsonSerializer.Deserialize(await File.ReadAllTextAsync(details.FilePath),
+                SerializationContext.Default.DictionaryStringAppMetadataResponse)!;
         }
 
         [Fact]

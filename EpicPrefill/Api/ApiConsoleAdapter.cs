@@ -1,7 +1,4 @@
-using Spectre.Console;
 using Spectre.Console.Rendering;
-using System.Linq;
-using System.Text;
 
 namespace EpicPrefill.Api;
 

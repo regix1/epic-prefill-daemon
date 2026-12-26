@@ -1,14 +1,3 @@
-using EpicPrefill.Handlers;
-using EpicPrefill.Models;
-using EpicPrefill.Settings;
-using System.Collections.Concurrent;
-using System.Net;
-using System.Net.Sockets;
-using System.Security.Cryptography;
-using System.Text;
-using System.Text.Json;
-using System.Text.Json.Serialization;
-
 #nullable enable
 
 namespace EpicPrefill.Api;
@@ -251,6 +240,12 @@ public class StatusData
     public bool IsLoggingIn { get; init; }
     public bool IsInitialized { get; init; }
     public bool IsPrefilling { get; init; }
+
+    /// <summary>
+    /// Why the last sign-in failed, for a client that missed the pushed reason: the same value as
+    /// <see cref="AuthStateData.ReasonCode"/>. Null once the next sign-in starts.
+    /// </summary>
+    public string? SignInFailure { get; init; }
 
     /// <summary>
     /// UTC ISO-8601 expiry of the refresh token (refresh_expires_at). Null when not logged in / no token on disk.

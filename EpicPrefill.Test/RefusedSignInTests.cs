@@ -4,7 +4,6 @@ using System.Reflection;
 using System.Text.Json;
 using EpicPrefill.Api;
 using EpicPrefill.Handlers;
-using EpicPrefill.Models;
 using EpicPrefill.Models.ApiResponses;
 using EpicPrefill.Models.Exceptions;
 using EpicPrefill.Settings;
@@ -316,10 +315,8 @@ public sealed class RefusedSignInTests : IDisposable
 
     private static async Task<bool> SaysASignInRunsAsync(SocketCommandInterface commands)
     {
-        CommandResponse answer = await SendAsync(commands, new CommandRequest { Id = "status", Type = "status" });
-        string json = JsonSerializer.Serialize(answer, DaemonSerializationContext.Default.CommandResponse);
-        using JsonDocument status = JsonDocument.Parse(json);
-        Assert.True(status.RootElement.GetProperty("data").TryGetProperty("isLoggingIn", out JsonElement value), json);
+        JsonElement status = await SignInReasonInStatusTests.ReadStatusAsync(commands);
+        Assert.True(status.TryGetProperty("isLoggingIn", out JsonElement value), status.GetRawText());
         return value.GetBoolean();
     }
 

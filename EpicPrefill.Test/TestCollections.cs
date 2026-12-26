@@ -1,5 +1,3 @@
-using Xunit;
-
 namespace EpicPrefill.Test
 {
     /// <summary>

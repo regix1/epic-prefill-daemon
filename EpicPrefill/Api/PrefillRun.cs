@@ -1,7 +1,5 @@
 #nullable enable
 
-using System.Threading;
-
 namespace EpicPrefill.Api;
 
 public sealed class PrefillRun : IPrefillProgress

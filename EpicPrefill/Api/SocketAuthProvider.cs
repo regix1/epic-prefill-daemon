@@ -1,7 +1,5 @@
 #nullable enable
 
-using System.Runtime.InteropServices;
-
 namespace EpicPrefill.Api;
 
 /// <summary>

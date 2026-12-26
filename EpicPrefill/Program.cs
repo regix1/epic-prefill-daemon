@@ -1,7 +1,3 @@
-using EpicPrefill.Api;
-using EpicPrefill.Settings;
-using Spectre.Console;
-
 namespace EpicPrefill
 {
     public static class Program

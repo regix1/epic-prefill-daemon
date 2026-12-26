@@ -2,7 +2,6 @@ using System.Text.Json;
 using EpicPrefill.Api;
 using EpicPrefill.Models.ApiResponses;
 using EpicPrefill.Settings;
-using Xunit;
 
 namespace EpicPrefill.Test
 {

@@ -4,7 +4,6 @@ using System.Reflection;
 using System.Text.Json;
 using EpicPrefill.Api;
 using EpicPrefill.Handlers;
-using EpicPrefill.Models.ApiResponses;
 using EpicPrefill.Settings;
 
 namespace EpicPrefill.Test;

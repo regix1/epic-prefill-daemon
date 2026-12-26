@@ -75,29 +75,13 @@ public sealed class FullDiskTests
         using var answers = new EpicApiAuthAndCatalogTests.EpicCatalogAndManifestHandler(assets,
             assets.ToDictionary(asset => asset.CatalogItemId, asset => $$$"""{"item":{"title":"{{{asset.AppId}}}","keyImages":[]}}"""));
         using EpicPrefillApi api = EpicApiAuthAndCatalogTests.CreateApi(answers, []);
-        string copy = Path.Combine(AppConfig.TempDir, "metadataCache.json");
-        bool saved = File.Exists(copy);
-        if (saved)
-        {
-            File.Move(copy, copy + ".original", overwrite: true);
-        }
-        Directory.CreateDirectory(copy);
-        try
-        {
-            int shown = 0;
-            Exception? failure = await Record.ExceptionAsync(async () =>
-                shown = (await api.GetOwnedGamesAsync().WaitAsync(TimeSpan.FromSeconds(20))).Count);
+        using var details = new GameDetailsFileAside();
+        Directory.CreateDirectory(details.FilePath);
+        int shown = 0;
+        Exception? failure = await Record.ExceptionAsync(async () =>
+            shown = (await api.GetOwnedGamesAsync().WaitAsync(TimeSpan.FromSeconds(20))).Count);
 
-            Assert.True(failure is null && shown == games,
-                $"Epic answered for all {games} games, but their details could not be saved and the library shows {shown}: {failure?.GetType().Name}: {failure?.Message}");
-        }
-        finally
-        {
-            Directory.Delete(copy);
-            if (saved)
-            {
-                File.Move(copy + ".original", copy);
-            }
-        }
+        Assert.True(failure is null && shown == games,
+            $"Epic answered for all {games} games, but their details could not be saved and the library shows {shown}: {failure?.GetType().Name}: {failure?.Message}");
     }
 }

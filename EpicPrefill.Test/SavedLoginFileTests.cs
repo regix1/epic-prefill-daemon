@@ -40,8 +40,7 @@ public sealed class SavedLoginFileTests : IDisposable
 
         Assert.False(refused.Success, $"Log out answered '{refused.Message}' although the delete was refused");
         Assert.True(File.Exists(keyPath), "the key of a login that stays was deleted");
-        CommandResponse status = await DaemonCommandTests.SendAsync(commands, new CommandRequest { Id = "status", Type = "status" });
-        Assert.True(Assert.IsType<StatusData>(status.Data).IsLoggedIn, "a log out that failed signed the container out");
+        await AssertSignedInAsync(commands);
     }
 
     [Fact]
