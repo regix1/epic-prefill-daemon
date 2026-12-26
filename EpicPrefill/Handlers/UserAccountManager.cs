@@ -17,12 +17,20 @@ namespace EpicPrefill.Handlers
         private OauthToken _token;
         private long _generation;
 
-        // Covers the login file and the field below together, for every account manager of the process.
-        private static readonly object StoreLock = new();
+        // Covers the login file and the fields below together, for every account manager of the process. Always the last
+        // lock taken: sign-ins save while they hold their own locks, so waiting for another lock under it could hang.
+        internal static readonly object StoreLock = new();
 
         // A renewed login whose save failed, as the text for the file. Epic does not accept the refresh token still in
         // the file again, so the next account manager that finds that token there continues with this login.
         private static (string FileRefreshToken, string RefreshToken, string Json)? _unsavedRenewal;
+
+        // Account managers and log outs are numbered in the order they come. A login is saved only while neither a log
+        // out nor the login of a newer account manager came after it. A cancel changes none of these numbers.
+        private static long _lastSignIn;
+        private static long _lastSaved;
+        private static long _lastLogOut;
+        private readonly long _signIn = Interlocked.Increment(ref _lastSignIn);
 
         //TODO I'm not sure where this link comes from.  Can I possibly setup my own?
         private const string LoginUrl = "https://legendary.gl/epiclogin";
@@ -157,10 +165,12 @@ namespace EpicPrefill.Handlers
                     {
                         lock (_tokenLock)
                         {
-                            if (generation != _generation) { throw new EpicLoginException("Account changed during authentication."); }
-                            // The refresh token of a renewal is spent, so the new login counts even when its save fails.
-                            if (sentRefreshToken != null) { _token = token; }
-                            Save(token, sentRefreshToken);
+                            // The refresh token of a renewal is spent, so the new login counts even when its save fails,
+                            // and it is saved even when its session ended meanwhile.
+                            bool sessionEnded = generation != _generation;
+                            if (sentRefreshToken != null && !sessionEnded) { _token = token; }
+                            if (sentRefreshToken != null || !sessionEnded) { Save(token, sentRefreshToken); }
+                            if (sessionEnded) { throw new EpicLoginException("Account changed during authentication."); }
                             _token = token;
                         }
                         if (sentRefreshToken != null) { cancellationToken.ThrowIfCancellationRequested(); }
@@ -368,7 +378,8 @@ namespace EpicPrefill.Handlers
                         // Migration path: file is legacy plaintext JSON — load it then immediately re-save encrypted
                         ansiConsole.LogMarkupLine("Migrating account credentials to encrypted storage...");
                         accountManager.OauthToken = JsonSerializer.Deserialize(rawContent, SerializationContext.Default.OauthToken);
-                        accountManager.Save(accountManager.OauthToken);
+                        // Not a new login, so it does not count as one that was saved.
+                        WriteStore(JsonSerializer.Serialize(accountManager.OauthToken, SerializationContext.Default.OauthToken));
                     }
                 }
                 catch (Exception ex) when (ex is CryptographicException or FormatException or JsonException)
@@ -408,6 +419,7 @@ namespace EpicPrefill.Handlers
             string json = JsonSerializer.Serialize(token, SerializationContext.Default.OauthToken);
             lock (StoreLock)
             {
+                if (_signIn < _lastLogOut || _signIn < _lastSaved) { throw new EpicLoginException("Account changed during authentication."); }
                 try
                 {
                     WriteStore(json);
@@ -422,8 +434,22 @@ namespace EpicPrefill.Handlers
                     throw;
                 }
                 _unsavedRenewal = null;
+                _lastSaved = _signIn;
             }
         }
+
+        /// <summary>
+        /// Ends every sign-in that began until now: none of them can save its login any more, and a renewed login whose
+        /// save failed leaves the memory. The caller holds <see cref="StoreLock"/> from the delete of the file to this.
+        /// </summary>
+        internal static void ForgetSignIns()
+        {
+            _lastLogOut = Interlocked.Increment(ref _lastSignIn);
+            _unsavedRenewal = null;
+        }
+
+        /// <summary>True when a login was saved after the last log out. Read under <see cref="StoreLock"/>.</summary>
+        internal static bool SavedSinceLogOut => _lastSaved > _lastLogOut;
 
         private static void WriteStore(string json)
         {
@@ -453,53 +479,57 @@ namespace EpicPrefill.Handlers
         /// </summary>
         public static OauthToken TryReadStoredToken()
         {
-            try
+            // Held from the read to the delete, so a login saved in between is never the file that is deleted.
+            lock (StoreLock)
             {
-                if (!File.Exists(AppConfig.AccountSettingsStorePath))
+                try
                 {
+                    if (!File.Exists(AppConfig.AccountSettingsStorePath))
+                    {
+                        return null;
+                    }
+
+                    string rawContent = File.ReadAllText(AppConfig.AccountSettingsStorePath).Trim();
+                    string json = TokenStorageEncryption.IsEncrypted(rawContent)
+                        ? TokenStorageEncryption.Decrypt(rawContent)
+                        : rawContent;
+
+                    return JsonSerializer.Deserialize(json, SerializationContext.Default.OauthToken);
+                }
+                catch (Exception ex) when (ex is CryptographicException or FormatException)
+                {
+                    // Store was encrypted under a key this container cannot reproduce, or its text was cut off. Discard the
+                    // stale file so a subsequent LoadFromFile() self-heals instead of failing again.
+                    try
+                    {
+                        File.Delete(AppConfig.AccountSettingsStorePath);
+                    }
+                    catch (Exception)
+                    {
+                        // Deletion is best-effort.
+                    }
                     return null;
                 }
-
-                var rawContent = File.ReadAllText(AppConfig.AccountSettingsStorePath).Trim();
-                var json = TokenStorageEncryption.IsEncrypted(rawContent)
-                    ? TokenStorageEncryption.Decrypt(rawContent)
-                    : rawContent;
-
-                return JsonSerializer.Deserialize(json, SerializationContext.Default.OauthToken);
-            }
-            catch (Exception ex) when (ex is CryptographicException or FormatException)
-            {
-                // Store was encrypted under a key this container cannot reproduce, or its text was cut off. Discard the
-                // stale file so a subsequent LoadFromFile() self-heals instead of failing again.
-                try
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
-                    File.Delete(AppConfig.AccountSettingsStorePath);
+                    // The store or its key could not be read this time. Both files stay for the next read.
+                    return null;
                 }
-                catch (Exception)
+                catch (JsonException)
                 {
-                    // Deletion is best-effort.
+                    // Decrypted (or plaintext) content is not valid/current-schema JSON - e.g. a corrupt
+                    // write or a store from an older schema version. Discard the stale file so a
+                    // subsequent LoadFromFile() self-heals instead of failing again.
+                    try
+                    {
+                        File.Delete(AppConfig.AccountSettingsStorePath);
+                    }
+                    catch (Exception)
+                    {
+                        // Deletion is best-effort.
+                    }
+                    return null;
                 }
-                return null;
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                // The store or its key could not be read this time. Both files stay for the next read.
-                return null;
-            }
-            catch (JsonException)
-            {
-                // Decrypted (or plaintext) content is not valid/current-schema JSON - e.g. a corrupt
-                // write or a store from an older schema version. Discard the stale file so a
-                // subsequent LoadFromFile() self-heals instead of failing again.
-                try
-                {
-                    File.Delete(AppConfig.AccountSettingsStorePath);
-                }
-                catch (Exception)
-                {
-                    // Deletion is best-effort.
-                }
-                return null;
             }
         }
 

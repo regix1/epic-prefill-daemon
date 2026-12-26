@@ -5,6 +5,7 @@ using System.Text.Json;
 using EpicPrefill.Api;
 using EpicPrefill.Handlers;
 using EpicPrefill.Models.ApiResponses;
+using EpicPrefill.Models.Exceptions;
 using EpicPrefill.Settings;
 using LancachePrefill.Common;
 using Microsoft.AspNetCore.WebUtilities;
@@ -256,7 +257,7 @@ public sealed class SavedLoginFileTests : IDisposable
         DaemonCommandTests.SetField(third, "_client", new HttpClient(epic));
         await third.ImportRefreshTokenAsync("handed-over-late");
 
-        await FailToSaveTheRenewalAsync(first, epic);
+        await Assert.ThrowsAsync<EpicLoginException>(() => first.LoginAsync().WaitAsync(TimeSpan.FromSeconds(10)));
         UserAccountManager other = SavedLoginOutlivesRefusedReadsTests.Load();
         Assert.Equal("other-account", other.OauthToken?.RefreshToken);
 
@@ -409,7 +410,7 @@ public sealed class SavedLoginFileTests : IDisposable
     }
 
     // A saved login whose access has run out, in an account manager that asks the given service.
-    private static UserAccountManager LoadRunOut(string refreshToken, RenewingEpic epic)
+    internal static UserAccountManager LoadRunOut(string refreshToken, RenewingEpic epic)
     {
         File.WriteAllText(AccountPath, JsonSerializer.Serialize(new OauthToken
         {
@@ -424,7 +425,7 @@ public sealed class SavedLoginFileTests : IDisposable
     }
 
     // One log in whose answer cannot be saved. Its session then ends as Shutdown ends it.
-    private static async Task FailToSaveTheRenewalAsync(UserAccountManager account, RenewingEpic epic)
+    internal static async Task FailToSaveTheRenewalAsync(UserAccountManager account, RenewingEpic epic)
     {
         DaemonCommandTests.SetField(account, "_client", new HttpClient(epic));
         account.OauthToken.ExpiresAt = DateTime.UtcNow.AddHours(-1);
@@ -547,14 +548,23 @@ public sealed class SavedLoginFileTests : IDisposable
         }
     }
 
-    private static object PrivateField(object target, string name)
+    internal static object PrivateField(object target, string name)
         => target.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(target)!;
+
+    // Epic's answer to a sign-in. Without the daemon's own format, which a test can replace while Epic answers.
+    internal static string TokenAnswer(string refreshToken, string accessToken) => JsonSerializer.Serialize(new OauthToken
+    {
+        AccessToken = accessToken,
+        ExpiresAt = DateTime.UtcNow.AddHours(8),
+        RefreshToken = refreshToken,
+        RefreshTokenExpiresAt = DateTime.UtcNow.AddDays(30)
+    });
 
     /// <summary>
     /// Epic with an empty library. It answers each sign-in request with the next of the given refresh tokens, once it
     /// may, and records the refresh token of each request.
     /// </summary>
-    private sealed class RenewingEpic(params string[] refreshTokens)
+    internal sealed class RenewingEpic(params string[] refreshTokens)
         : DelegatingHandler(new EpicApiAuthAndCatalogTests.EpicCatalogAndManifestHandler([], new Dictionary<string, string>()))
     {
         public bool Held { get; init; }
@@ -584,13 +594,7 @@ public sealed class SavedLoginFileTests : IDisposable
             string refreshToken = refreshTokens[Math.Min(SentTokens.Count, refreshTokens.Length) - 1];
             return new HttpResponseMessage(HttpStatusCode.OK)
             {
-                Content = new StringContent(JsonSerializer.Serialize(new OauthToken
-                {
-                    AccessToken = "access-of-" + refreshToken,
-                    ExpiresAt = DateTime.UtcNow.AddHours(8),
-                    RefreshToken = refreshToken,
-                    RefreshTokenExpiresAt = DateTime.UtcNow.AddDays(30)
-                }, SerializationContext.Default.OauthToken))
+                Content = new StringContent(TokenAnswer(refreshToken, "access-of-" + refreshToken))
             };
         }
     }

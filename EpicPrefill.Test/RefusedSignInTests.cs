@@ -61,7 +61,7 @@ public sealed class RefusedSignInTests : IDisposable
             }
         });
         Assert.True(start.Success, start.Error);
-        OwnedOperationCoordinator owner = (OwnedOperationCoordinator)PrivateField(commands, "_prefillOperation");
+        OwnedOperationCoordinator owner = (OwnedOperationCoordinator)SavedLoginFileTests.PrivateField(commands, "_prefillOperation");
         await ConcurrentPrefillTests.WaitUntilAsync(() => owner.GetActiveOperations().Count == 0);
         Assert.Equal("auth-lost", owner.GetOperation("run")!.Reason);
 
@@ -217,9 +217,9 @@ public sealed class RefusedSignInTests : IDisposable
         try
         {
             await commands.StartAsync();
-            object server = PrivateField(commands, "_socketServer");
-            int port = ((IPEndPoint)((Socket)PrivateField(server, "_listener")).LocalEndPoint!).Port;
-            var clients = (System.Collections.IDictionary)PrivateField(server, "_clients");
+            object server = SavedLoginFileTests.PrivateField(commands, "_socketServer");
+            int port = ((IPEndPoint)((Socket)SavedLoginFileTests.PrivateField(server, "_listener")).LocalEndPoint!).Port;
+            var clients = (System.Collections.IDictionary)SavedLoginFileTests.PrivateField(server, "_clients");
             using var heldClient = new TcpClient();
             await heldClient.ConnectAsync(IPAddress.Loopback, port);
             await ConcurrentPrefillTests.WaitUntilAsync(() => clients.Count == 1);
@@ -308,7 +308,7 @@ public sealed class RefusedSignInTests : IDisposable
         else
         {
             signIn.SetException(new EpicLoginException("Saved login rejected by Epic"));
-            await ConcurrentPrefillTests.WaitUntilAsync(() => ((Task)PrivateField(commands, "_loginTask")).IsCompleted);
+            await ConcurrentPrefillTests.WaitUntilAsync(() => ((Task)SavedLoginFileTests.PrivateField(commands, "_loginTask")).IsCompleted);
         }
         Assert.False(await SaysASignInRunsAsync(commands));
     }
@@ -319,9 +319,6 @@ public sealed class RefusedSignInTests : IDisposable
         Assert.True(status.TryGetProperty("isLoggingIn", out JsonElement value), status.GetRawText());
         return value.GetBoolean();
     }
-
-    private static object PrivateField(object target, string name)
-        => target.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(target)!;
 
     internal static OauthToken SavedToken(DateTime expiresAt) => new()
     {

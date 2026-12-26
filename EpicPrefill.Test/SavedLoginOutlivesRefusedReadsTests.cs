@@ -1,6 +1,5 @@
 using System.Net;
 using System.Net.Sockets;
-using System.Reflection;
 using System.Text.Json;
 using EpicPrefill.Api;
 using EpicPrefill.Handlers;
@@ -159,11 +158,11 @@ public sealed class SavedLoginOutlivesRefusedReadsTests : IDisposable
         try
         {
             await commands.StartAsync();
-            object server = PrivateField(commands, "_socketServer");
+            object server = SavedLoginFileTests.PrivateField(commands, "_socketServer");
             using var client = new TcpClient();
-            await client.ConnectAsync(IPAddress.Loopback, ((IPEndPoint)((Socket)PrivateField(server, "_listener")).LocalEndPoint!).Port);
+            await client.ConnectAsync(IPAddress.Loopback, ((IPEndPoint)((Socket)SavedLoginFileTests.PrivateField(server, "_listener")).LocalEndPoint!).Port);
             await ConcurrentPrefillTests.WaitUntilAsync(
-                () => ((System.Collections.IDictionary)PrivateField(server, "_clients")).Count == 1);
+                () => ((System.Collections.IDictionary)SavedLoginFileTests.PrivateField(server, "_clients")).Count == 1);
             CommandRequest request = command == "login"
                 ? new CommandRequest { Id = "sign-in", Type = command }
                 : await AutoLoginProtocolTests.SavedLoginRequestAsync(commands);
@@ -193,9 +192,6 @@ public sealed class SavedLoginOutlivesRefusedReadsTests : IDisposable
             Environment.SetEnvironmentVariable("PREFILL_SOCKET_SECRET", originalSecret);
         }
     }
-
-    private static object PrivateField(object target, string name)
-        => target.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(target)!;
 
     // The new sign-in ends while the path is still refused, or after it can be read again.
     private static async Task<List<string>> CheckBothOrdersAsync(string refused, Action refuse, Action open)

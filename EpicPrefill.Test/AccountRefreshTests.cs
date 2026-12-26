@@ -30,7 +30,8 @@ public sealed class AccountRefreshTests
         handler.Release.TrySetResult();
         await Assert.ThrowsAsync<EpicPrefill.Models.Exceptions.EpicLoginException>(() => refresh);
         Assert.Null(account.OauthToken);
-        Assert.Equal(0, saved);
+        // Epic has spent the older refresh token, so the file must get the new one.
+        Assert.Equal(1, saved);
     }
 
     [Fact]

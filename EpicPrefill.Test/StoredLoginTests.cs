@@ -1,6 +1,8 @@
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using EpicPrefill.Api;
+using EpicPrefill.Handlers;
 using EpicPrefill.Settings;
 
 namespace EpicPrefill.Test;
@@ -59,6 +61,30 @@ public sealed class StoredLoginTests : IDisposable
         File.WriteAllBytes(AccountPath, whole[..^1]);
         await SavedLoginOutlivesRefusedReadsTests.SignInAsync(SavedLoginOutlivesRefusedReadsTests.Load());
         Assert.Equal("new-refresh-token", SavedLoginOutlivesRefusedReadsTests.Load().OauthToken?.RefreshToken);
+    }
+
+    // A save writes a file beside the login file and then moves it there. The lock stands for a save under way.
+    [Theory]
+    [InlineData("status")]
+    [InlineData("logout")]
+    public async Task ACommandDeletesNoLoginFileDuringASaveAsync(string command)
+    {
+        File.WriteAllText(AccountPath, "cut off");
+        object storeLock = typeof(UserAccountManager)
+            .GetField("StoreLock", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;
+        using var commands = new SocketCommandInterface(0);
+        Task<CommandResponse> answer;
+        bool deletedDuringTheSave;
+        lock (storeLock)
+        {
+            answer = Task.Run(() => DaemonCommandTests.SendAsync(commands, new CommandRequest { Id = command, Type = command }));
+            deletedDuringTheSave = SpinWait.SpinUntil(() => !File.Exists(AccountPath), TimeSpan.FromSeconds(1));
+        }
+        CommandResponse answered = await answer.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.False(deletedDuringTheSave, $"{command} deleted the login file while another sign-in was saving its login");
+        Assert.True(answered.Success, answered.Error);
+        Assert.False(File.Exists(AccountPath));
     }
 
     [Fact]

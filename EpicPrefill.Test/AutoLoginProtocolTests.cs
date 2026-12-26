@@ -74,9 +74,14 @@ public sealed class AutoLoginProtocolTests
     internal static async Task<CommandRequest> SavedLoginRequestAsync(SocketCommandInterface commands)
     {
         CommandResponse challenge = await SendAsync(commands, new CommandRequest { Id = "challenge", Type = "get-auto-login-challenge" });
+        return SavedLoginRequest(Assert.IsType<CredentialChallenge>(challenge.Data));
+    }
+
+    internal static CommandRequest SavedLoginRequest(CredentialChallenge challenge, string refreshToken = "saved-refresh-token")
+    {
         EncryptedCredentialResponse login = Encrypt(
-            Assert.IsType<CredentialChallenge>(challenge.Data),
-            JsonSerializer.Serialize(new RefreshTokenLogin { RefreshToken = "saved-refresh-token" },
+            challenge,
+            JsonSerializer.Serialize(new RefreshTokenLogin { RefreshToken = refreshToken },
                 DaemonSerializationContext.Default.RefreshTokenLogin));
         return new CommandRequest
         {

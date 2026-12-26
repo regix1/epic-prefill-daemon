@@ -344,6 +344,7 @@ public sealed class SocketCommandInterface : IDisposable
         CancellationTokenSource loginCts;
         lock (_loginLock)
         {
+            if (_api != null) CleanupApiInstance();
             _progress.OnLog(LogLevel.Info, "Starting secure login process via socket...");
             _signInFailure = null;
             _isLoggingIn = true;
@@ -548,6 +549,7 @@ public sealed class SocketCommandInterface : IDisposable
         CancellationTokenSource loginCts;
         lock (_loginLock)
         {
+            if (_api != null) CleanupApiInstance();
             _progress.OnLog(LogLevel.Info, "Starting headless (auto) login via socket...");
             _signInFailure = null;
             _isLoggingIn = true;
@@ -686,7 +688,12 @@ public sealed class SocketCommandInterface : IDisposable
         // Session 20260703-221336-2070027597 (RC6): logout previously deleted only the account
         // file, leaving storage.key on disk - any subsequent login re-persisted a token the SAME
         // key could still decrypt, making the erase-on-stop/clear-logins policy incomplete.
-        EraseAccountStore(_progress);
+        // From here on no sign-in that began before can save its login, however late it ends.
+        lock (Handlers.UserAccountManager.StoreLock)
+        {
+            EraseAccountStore(_progress);
+            Handlers.UserAccountManager.ForgetSignIns();
+        }
 
         _progress.OnLog(LogLevel.Info, "Logged out");
 
@@ -1319,10 +1326,9 @@ public sealed class SocketCommandInterface : IDisposable
     /// <summary>
     /// Tears down an api instance that lost the generation race (superseded by a logout or a cancel) without
     /// touching any of the shared fields, since a newer login/logout cycle may already own them.
-    /// After a logout it also erases the account store: <see cref="Handlers.UserAccountManager.LoginAsync"/> and
-    /// <c>ImportRefreshTokenAsync</c> save before the generation check runs, so a login that raced past the logout
-    /// can still have written a token. A cancel keeps the files, so the next login needs no new code. A sign-in that
-    /// began after the logout keeps them too: they are its own by now.
+    /// After a logout it also erases what is in the account store, also when a cancel came in between. A cancel alone
+    /// keeps the files, so the next login needs no new code. A sign-in that began after the logout keeps them too, while
+    /// it is in place or once it has saved its login: they are its own by now.
     /// </summary>
     private void DisposeOrphanedApi(EpicPrefillApi api, long loginGeneration)
     {
@@ -1335,9 +1341,10 @@ public sealed class SocketCommandInterface : IDisposable
 
         lock (_loginLock)
         {
-            long logoutGeneration = Interlocked.Read(ref _logoutGeneration);
-            if (logoutGeneration > loginGeneration && logoutGeneration == Interlocked.Read(ref _loginGeneration))
+            if (Interlocked.Read(ref _logoutGeneration) < loginGeneration || _api != null) { return; }
+            lock (Handlers.UserAccountManager.StoreLock)
             {
+                if (Handlers.UserAccountManager.SavedSinceLogOut) { return; }
                 try { EraseAccountStore(); }
                 catch (Exception ex) { _progress.OnLog(LogLevel.Warning, $"Could not remove account credentials from disk: {ex.Message}"); }
             }
@@ -1352,18 +1359,22 @@ public sealed class SocketCommandInterface : IDisposable
     /// </summary>
     private static void EraseAccountStore(SocketProgress? progress = null)
     {
-        try { File.Delete(AppConfig.AccountSettingsStorePath); }
-        catch (DirectoryNotFoundException) { /* Without its folder no login is saved. */ }
-        progress?.OnLog(LogLevel.Info, "No account credentials are left on disk");
+        // Without the lock, a save under way could put its file in place right after the delete, without its key.
+        lock (Handlers.UserAccountManager.StoreLock)
+        {
+            try { File.Delete(AppConfig.AccountSettingsStorePath); }
+            catch (DirectoryNotFoundException) { /* Without its folder no login is saved. */ }
+            progress?.OnLog(LogLevel.Info, "No account credentials are left on disk");
 
-        string keyPath = Path.Combine(AppConfig.ConfigDir, "storage.key");
-        try
-        {
-            if (File.Exists(keyPath)) File.Delete(keyPath);
-        }
-        catch (Exception ex)
-        {
-            progress?.OnLog(LogLevel.Warning, $"Could not remove storage key from disk: {ex.Message}");
+            string keyPath = Path.Combine(AppConfig.ConfigDir, "storage.key");
+            try
+            {
+                if (File.Exists(keyPath)) File.Delete(keyPath);
+            }
+            catch (Exception ex)
+            {
+                progress?.OnLog(LogLevel.Warning, $"Could not remove storage key from disk: {ex.Message}");
+            }
         }
     }
 

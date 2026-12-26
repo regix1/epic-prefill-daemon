@@ -78,6 +78,41 @@ public sealed class LogoutDuringCatalogReadTests : IDisposable
         }
     }
 
+    [Fact(Timeout = 30_000)]
+    public async Task AReadOfTheAccountANewSignInReplacedAnswersAuthLostAsync()
+    {
+        string appId = "replaced-cat-" + Guid.NewGuid().ToString("N");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var details = new GameDetailsFileAside();
+        using var handler = new HeldCatalogHandler(appId, "cat-" + appId, entered, release, new TaskCompletionSource(), HttpStatusCode.OK);
+        using EpicPrefillApi replaced = EpicApiAuthAndCatalogTests.CreateApi(handler, [appId]);
+        using var commands = new SocketCommandInterface(0, (string _, CancellationToken _) => Task.CompletedTask);
+        DaemonCommandTests.SetField(commands, "_api", replaced);
+        DaemonCommandTests.SetField(commands, "_isLoggedIn", true);
+
+        try
+        {
+            Task<CommandResponse> read = DaemonCommandTests.SendAsync(commands, new CommandRequest { Id = "owned", Type = "get-owned-games" });
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            // As a refused token leaves the container: signed out, with the session still in place.
+            DaemonCommandTests.SetField(commands, "_isLoggedIn", false);
+            CommandResponse started = await DaemonCommandTests.SendAsync(commands, await AutoLoginProtocolTests.SavedLoginRequestAsync(commands));
+            Assert.True(started.Success, started.Error);
+            await ((Task)SavedLoginFileTests.PrivateField(commands, "_loginTask")).WaitAsync(TimeSpan.FromSeconds(5));
+
+            release.TrySetResult();
+            CommandResponse reply = await read.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.False(reply.Success, "the games of the replaced account were answered to the new sign-in");
+            Assert.Equal("auth-lost", reply.ErrorCode);
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+    }
+
     private static void RestoreOrDelete(string path, bool existed, byte[]? content)
     {
         if (existed && content != null)
@@ -96,7 +131,8 @@ public sealed class LogoutDuringCatalogReadTests : IDisposable
         string catalogId,
         TaskCompletionSource firstEntered,
         TaskCompletionSource releaseFirst,
-        TaskCompletionSource secondAssetsSent) : HttpMessageHandler
+        TaskCompletionSource secondAssetsSent,
+        HttpStatusCode catalogStatus = HttpStatusCode.Unauthorized) : HttpMessageHandler
     {
         private int _assetsRequests;
         private int _catalogRequests;
@@ -112,7 +148,7 @@ public sealed class LogoutDuringCatalogReadTests : IDisposable
                     firstEntered.TrySetResult();
                     await releaseFirst.Task;
                 }
-                return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+                return new HttpResponseMessage(catalogStatus) { Content = new StringContent("{}", Encoding.UTF8, "application/json") };
             }
 
             if (Interlocked.Increment(ref _assetsRequests) == 2)
