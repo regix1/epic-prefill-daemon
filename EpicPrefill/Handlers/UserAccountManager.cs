@@ -23,7 +23,7 @@ namespace EpicPrefill.Handlers
 
         // A renewed login whose save failed, as the text for the file. Epic does not accept the refresh token still in
         // the file again, so the next account manager that finds that token there continues with this login.
-        private static (string FileRefreshToken, string RefreshToken, string Json)? _unsavedRenewal;
+        private static (string FileRefreshToken, string RefreshToken, string Json, long SignIn)? _unsavedRenewal;
 
         // Account managers and log outs are numbered in the order they come. A login is saved only while neither a log
         // out nor the login of a newer account manager came after it. A cancel changes none of these numbers.
@@ -427,11 +427,63 @@ namespace EpicPrefill.Handlers
                     string fileRefreshToken = _unsavedRenewal is { } earlier && earlier.RefreshToken == sentRefreshToken
                         ? earlier.FileRefreshToken
                         : sentRefreshToken;
-                    _unsavedRenewal = (fileRefreshToken, token.RefreshToken, json);
+                    _unsavedRenewal = (fileRefreshToken, token.RefreshToken, json, _signIn);
                     throw;
                 }
                 _unsavedRenewal = null;
                 _lastSaved = _signIn;
+            }
+        }
+
+        /// <summary>
+        /// Writes a renewed login whose earlier save failed. Writes only while the store file still holds the token
+        /// that was renewed, so it never recreates a signed-out file or replaces a newer login, and keeps the login in
+        /// memory when reading or writing fails.
+        /// </summary>
+        internal static bool SaveUnsavedRenewal()
+        {
+            lock (StoreLock)
+            {
+                if (_unsavedRenewal is not { } renewal || !File.Exists(AppConfig.AccountSettingsStorePath))
+                {
+                    return false;
+                }
+
+                OauthToken stored;
+                try
+                {
+                    string rawContent = File.ReadAllText(AppConfig.AccountSettingsStorePath).Trim();
+                    string json = TokenStorageEncryption.IsEncrypted(rawContent)
+                        ? TokenStorageEncryption.Decrypt(rawContent)
+                        : rawContent;
+                    stored = JsonSerializer.Deserialize(json, SerializationContext.Default.OauthToken);
+                }
+                catch (Exception)
+                {
+                    // Keep the renewal for the next try; callers run on a timer or at stop and must not throw or repeat log lines.
+                    return false;
+                }
+
+                if (stored?.RefreshToken != renewal.FileRefreshToken)
+                {
+                    // Another login replaced the file on disk, so this renewal is no longer the current account.
+                    _unsavedRenewal = null;
+                    return false;
+                }
+
+                try
+                {
+                    WriteStore(renewal.Json);
+                }
+                catch (Exception)
+                {
+                    // Keep the renewal for the next try; callers run on a timer or at stop and must not throw or repeat log lines.
+                    return false;
+                }
+
+                _lastSaved = renewal.SignIn;
+                _unsavedRenewal = null;
+                return true;
             }
         }
 
@@ -540,7 +592,10 @@ namespace EpicPrefill.Handlers
         /// refresh_token grant and persists it encrypted to disk. Mirrors the interactive flow but skips the
         /// authorization-code step, enabling non-interactive (container) login.
         /// </summary>
-        public async Task ImportRefreshTokenAsync(string refreshToken, CancellationToken cancellationToken = default)
+        public async Task ImportRefreshTokenAsync(
+            string refreshToken,
+            CancellationToken stopToken = default,
+            CancellationToken cancellationToken = default)
         {
             await _loginLock.WaitAsync(cancellationToken);
             try
@@ -559,16 +614,37 @@ namespace EpicPrefill.Handlers
                 { "refresh_token", refreshToken }
             };
 
+                // A daemon stop cancels both tokens, while a person's cancel cancels only cancellationToken and ends
+                // the request at once. Giving a sent renewal 5 more seconds on stop lets an answered login be saved.
+                using var renewalEnd = new CancellationTokenSource();
+                using CancellationTokenRegistration callerCancel = stopToken.CanBeCanceled
+                    ? cancellationToken.Register(() =>
+                    {
+                        if (stopToken.IsCancellationRequested)
+                        {
+                            renewalEnd.CancelAfter(TimeSpan.FromSeconds(5));
+                        }
+                        else
+                        {
+#pragma warning disable AsyncFixer02 // CancellationToken.Register callbacks cannot await asynchronous cancellation.
+                            renewalEnd.Cancel();
+#pragma warning restore AsyncFixer02
+                        }
+                    })
+                    : default;
+                cancellationToken.ThrowIfCancellationRequested();
+                CancellationToken requestToken = stopToken.CanBeCanceled ? renewalEnd.Token : cancellationToken;
+
                 var authUri = new Uri($"https://{OauthHost}/account/api/oauth/token");
                 using var request = new HttpRequestMessage(HttpMethod.Post, authUri);
                 request.Headers.Authorization = BasicAuthentication.ToAuthenticationHeader(BasicUsername, BasicPassword);
                 request.Content = new FormUrlEncodedContent(requestParams);
 
-                using var response = await _client.SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken);
+                using var response = await _client.SendAsync(request, HttpCompletionOption.ResponseContentRead, requestToken);
 
                 if (!response.IsSuccessStatusCode)
                 {
-                    var errorBody = await response.Content.ReadAsStringAsync(cancellationToken);
+                    var errorBody = await response.Content.ReadAsStringAsync(requestToken);
                     CheckForCorrectiveAction(errorBody);
                     if (response.StatusCode is System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
                     {
@@ -577,8 +653,8 @@ namespace EpicPrefill.Handlers
                     throw new EpicLoginException($"Headless login failed - Epic answered HTTP {(int)response.StatusCode}. Try again in a few moments.");
                 }
 
-                using var responseStream = await response.Content.ReadAsStreamAsync(cancellationToken);
-                var token = await JsonSerializer.DeserializeAsync(responseStream, SerializationContext.Default.OauthToken, cancellationToken);
+                using var responseStream = await response.Content.ReadAsStreamAsync(requestToken);
+                var token = await JsonSerializer.DeserializeAsync(responseStream, SerializationContext.Default.OauthToken, requestToken);
 
                 if (token == null)
                 {
@@ -591,6 +667,7 @@ namespace EpicPrefill.Handlers
                     Save(token);
                     _token = token;
                 }
+                cancellationToken.ThrowIfCancellationRequested();
             }
             finally { _loginLock.Release(); }
         }

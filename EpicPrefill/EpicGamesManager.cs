@@ -424,16 +424,22 @@
         }
 
         public List<string> LoadPreviouslySelectedApps()
+            => LoadPreviouslySelectedApps(AppConfig.UserSelectedAppsPath);
+
+        internal List<string> LoadPreviouslySelectedApps(string path)
         {
             string json;
             lock (SelectedAppsLock)
             {
-                if (!File.Exists(AppConfig.UserSelectedAppsPath))
+                try
                 {
+                    json = File.ReadAllText(path);
+                }
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+                {
+                    // Only a missing file or folder means nothing was saved; File.Exists would also hide an unreadable folder.
                     return new List<string>();
                 }
-
-                json = File.ReadAllText(AppConfig.UserSelectedAppsPath);
             }
 
             return JsonSerializer.Deserialize(json, SerializationContext.Default.ListString);

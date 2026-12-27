@@ -97,6 +97,109 @@ public sealed class LateLoginSaveTests : IDisposable
             $"The log out left the renewed login in memory: the container reads '{found}' from a file that holds 'forgotten-saved'");
     }
 
+    [Fact]
+    public async Task StopDuringHeldRenewalSavesNormalSignInAsync()
+    {
+        File.WriteAllText(AppConfig.AccountSettingsStorePath, JsonSerializer.Serialize(new OauthToken
+        {
+            AccessToken = "expired-access",
+            ExpiresAt = DateTime.UtcNow.AddHours(-1),
+            RefreshToken = Earlier,
+            RefreshTokenExpiresAt = DateTime.UtcNow.AddDays(30)
+        }, SerializationContext.Default.OauthToken));
+        Assert.Equal(Earlier, SavedLoginOutlivesRefusedReadsTests.Load().OauthToken?.RefreshToken);
+
+        using var epic = new EpicOnThisMachine();
+        using var commands = new SocketCommandInterface(0);
+        Task? loginTask = null;
+        try
+        {
+            CommandResponse started = await DaemonCommandTests.SendAsync(commands, new CommandRequest { Id = "login", Type = "login" });
+            Assert.True(started.Success, started.Error);
+            loginTask = LoginTask(commands);
+            await epic.AskedFor(Earlier).WaitAsync(_limit);
+
+            Task stop = commands.StopAsync();
+            await ConcurrentPrefillTests.WaitUntilAsync(() =>
+                ((CancellationTokenSource)SavedLoginFileTests.PrivateField(commands, "_cts")).IsCancellationRequested);
+            Assert.False(stop.IsCompleted, "Stop returned before the held renewal finished");
+
+            epic.Answer(Earlier);
+            await stop.WaitAsync(_limit);
+
+            Assert.Equal(Renewed(Earlier), SavedLoginFileTests.ReadSavedFileRefreshToken());
+        }
+        finally
+        {
+            epic.Answer(Earlier);
+            if (loginTask is not null)
+            {
+                await loginTask.WaitAsync(_limit);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task StopDuringHeldRenewalSavesAutoLoginAsync()
+    {
+        using var epic = new EpicOnThisMachine();
+        using var commands = new SocketCommandInterface(0);
+        Task? signIn = null;
+        try
+        {
+            signIn = await SignInAsync(commands, Second);
+            await epic.AskedFor(Second).WaitAsync(_limit);
+
+            Task stop = commands.StopAsync();
+            await ConcurrentPrefillTests.WaitUntilAsync(() =>
+                ((CancellationTokenSource)SavedLoginFileTests.PrivateField(commands, "_cts")).IsCancellationRequested);
+            Assert.False(stop.IsCompleted, "Stop returned before the held auto-login finished");
+
+            epic.Answer(Second);
+            await stop.WaitAsync(_limit);
+
+            Assert.Equal(Renewed(Second), SavedLoginFileTests.ReadSavedFileRefreshToken());
+        }
+        finally
+        {
+            epic.Answer(Second);
+            if (signIn is not null)
+            {
+                await signIn.WaitAsync(_limit);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task CancelDuringAutoLoginSavesNothingAsync()
+    {
+        using var epic = new EpicOnThisMachine();
+        using var commands = new SocketCommandInterface(0);
+        Task? signIn = null;
+        try
+        {
+            signIn = await SignInAsync(commands, Second);
+            await epic.AskedFor(Second).WaitAsync(_limit);
+
+            CommandResponse canceled = await DaemonCommandTests.SendAsync(commands, new CommandRequest { Id = "cancel", Type = "cancel-login" })
+                .WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.True(canceled.Success, canceled.Error);
+
+            epic.Answer(Second);
+            await signIn.WaitAsync(_limit);
+
+            Assert.False(File.Exists(AppConfig.AccountSettingsStorePath), "a canceled auto-login saved a login");
+        }
+        finally
+        {
+            epic.Answer(Second);
+            if (signIn is not null)
+            {
+                await signIn.WaitAsync(_limit);
+            }
+        }
+    }
+
     private static IEnumerable<Step[]> Orders(Step[] done, Step[] left)
         => left.Length == 0
             ? [done]

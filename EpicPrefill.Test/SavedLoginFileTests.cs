@@ -450,6 +450,180 @@ public sealed class SavedLoginFileTests : IDisposable
         Assert.Null(after.SignInFailure);
     }
 
+    [Fact]
+    public async Task AnUnsavedRenewalIsWrittenAfterSixtySecondsAsync()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        using var epic = new RenewingEpic("retry-renewed");
+        var clock = new CacheStatusClock(DateTimeOffset.UtcNow);
+        using var commands = new SocketCommandInterface(0, clock);
+        await commands.StartAsync();
+        try
+        {
+            await FailToSaveTheRenewalAsync(LoadRunOut("retry-saved", epic), epic);
+            Assert.Equal("retry-saved", ReadSavedFileRefreshToken());
+
+            SavedLoginOutlivesRefusedReadsTests.RefuseFolder();
+            try
+            {
+                clock.Advance(TimeSpan.FromSeconds(60));
+            }
+            finally
+            {
+                SavedLoginOutlivesRefusedReadsTests.OpenFolder();
+            }
+            Assert.Equal("retry-saved", ReadSavedFileRefreshToken());
+
+            clock.Advance(TimeSpan.FromSeconds(59));
+            Assert.Equal("retry-saved", ReadSavedFileRefreshToken());
+
+            clock.Advance(TimeSpan.FromSeconds(1));
+            Assert.Equal("retry-renewed", ReadSavedFileRefreshToken());
+        }
+        finally
+        {
+            await commands.StopAsync();
+        }
+    }
+
+    [Fact]
+    public async Task AnUnsavedRenewalIsWrittenAtStopAsync()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        using var epic = new RenewingEpic("stop-renewed");
+        var clock = new CacheStatusClock(DateTimeOffset.UtcNow);
+        using var commands = new SocketCommandInterface(0, clock);
+        await commands.StartAsync();
+        try
+        {
+            await FailToSaveTheRenewalAsync(LoadRunOut("stop-saved", epic), epic);
+            Assert.Equal("stop-saved", ReadSavedFileRefreshToken());
+        }
+        finally
+        {
+            await commands.StopAsync();
+        }
+
+        Assert.Equal("stop-renewed", ReadSavedFileRefreshToken());
+    }
+
+    [Fact]
+    public async Task ALogOutPreventsAnUnsavedRenewalFromWritingLaterAsync()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        using var epic = new RenewingEpic("logout-retry-renewed");
+        var clock = new CacheStatusClock(DateTimeOffset.UtcNow);
+        using var commands = new SocketCommandInterface(0, clock);
+        await commands.StartAsync();
+        try
+        {
+            await FailToSaveTheRenewalAsync(LoadRunOut("logout-retry-saved", epic), epic);
+
+            CommandResponse loggedOut = await DaemonCommandTests.SendAsync(commands, new CommandRequest { Id = "logout", Type = "logout" });
+            Assert.True(loggedOut.Success, loggedOut.Error);
+
+            clock.Advance(TimeSpan.FromSeconds(60));
+            Assert.False(File.Exists(AccountPath));
+        }
+        finally
+        {
+            await commands.StopAsync();
+        }
+
+        Assert.False(File.Exists(AccountPath));
+    }
+
+    [Fact]
+    public async Task ANewerLoginPreventsAnUnsavedRenewalFromWritingLaterAsync()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        using var epic = new RenewingEpic("older-retry-renewed", "newer-login");
+        var clock = new CacheStatusClock(DateTimeOffset.UtcNow);
+        using var commands = new SocketCommandInterface(0, clock);
+        await commands.StartAsync();
+        try
+        {
+            await FailToSaveTheRenewalAsync(LoadRunOut("older-retry-saved", epic), epic);
+            UserAccountManager other = SavedLoginOutlivesRefusedReadsTests.Load();
+            DaemonCommandTests.SetField(other, "_client", new HttpClient(epic));
+            await other.ImportRefreshTokenAsync("handed-over");
+            Assert.Equal("newer-login", ReadSavedFileRefreshToken());
+
+            clock.Advance(TimeSpan.FromSeconds(60));
+            Assert.Equal("newer-login", ReadSavedFileRefreshToken());
+        }
+        finally
+        {
+            await commands.StopAsync();
+        }
+
+        Assert.Equal("newer-login", ReadSavedFileRefreshToken());
+    }
+
+    [Fact]
+    public async Task AFileReplacedDirectlyPreventsAnUnsavedRenewalFromWritingLaterAsync()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        using var epic = new RenewingEpic("replaced-directly-renewed");
+        var clock = new CacheStatusClock(DateTimeOffset.UtcNow);
+        using var commands = new SocketCommandInterface(0, clock);
+        await commands.StartAsync();
+        try
+        {
+            await FailToSaveTheRenewalAsync(LoadRunOut("replaced-directly-saved", epic), epic);
+            SavedLoginOutlivesRefusedReadsTests.SaveLogin();
+            Assert.Equal("saved-refresh-token", ReadSavedFileRefreshToken());
+
+            clock.Advance(TimeSpan.FromSeconds(60));
+            Assert.Equal("saved-refresh-token", ReadSavedFileRefreshToken());
+        }
+        finally
+        {
+            await commands.StopAsync();
+        }
+
+        Assert.Equal("saved-refresh-token", ReadSavedFileRefreshToken());
+    }
+
+    [Fact]
+    public async Task ALogOutCutOffByAStopWhileARenewalIsHeldLeavesNoLoginAsync()
+    {
+        using var epic = new RenewingEpic("cutoff-renewed") { Held = true };
+        UserAccountManager account = LoadRunOut("cutoff-saved", epic);
+        using SocketCommandInterface commands = SignedIn(account, epic);
+        await StartRunAsync(commands, "renews");
+        await epic.Asked.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        using var stopCts = new CancellationTokenSource();
+        Task<CommandResponse> logOut = DaemonCommandTests.SendAsync(commands, new CommandRequest { Id = "logout", Type = "logout" }, stopCts.Token);
+        await ConcurrentPrefillTests.WaitUntilAsync(() => RunState(commands, "renews") is "canceling" or "canceled");
+        await stopCts.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => logOut.WaitAsync(TimeSpan.FromSeconds(10)));
+
+        epic.Answer.TrySetResult();
+        await WaitForTheEndAsync(commands, "renews").WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.False(File.Exists(AccountPath), "the renewal saved its login after the stopped log out");
+        Assert.Null(SavedLoginOutlivesRefusedReadsTests.Load().OauthToken);
+    }
+
+    internal static string? ReadSavedFileRefreshToken()
+    {
+        string keyPath = Path.Combine(AppConfig.ConfigDir, "storage.key");
+        if (!File.Exists(AccountPath) || !File.Exists(keyPath))
+        {
+            return null;
+        }
+        string raw = File.ReadAllText(AccountPath).Trim();
+        string json = TokenStorageEncryption.IsEncrypted(raw) ? TokenStorageEncryption.Decrypt(raw) : raw;
+        return JsonSerializer.Deserialize(json, SerializationContext.Default.OauthToken)?.RefreshToken;
+    }
+
     // A saved login whose access has run out, in an account manager that asks the given service.
     internal static UserAccountManager LoadRunOut(string refreshToken, RenewingEpic epic)
     {

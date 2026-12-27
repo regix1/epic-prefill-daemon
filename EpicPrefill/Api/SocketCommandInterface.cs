@@ -24,6 +24,7 @@ public sealed class SocketCommandInterface : IDisposable
     private CancellationTokenSource? _loginCts;
     private EpicPrefillApi? _api;
     private Task? _loginTask;
+    private ITimer? _renewalSaveTimer;
     private volatile bool _isLoggedIn;
     private volatile bool _isLoggingIn;
     // Why the last sign-in failed, until the next one starts. Written under _loginLock before _isLoggingIn changes, so a
@@ -59,6 +60,8 @@ public sealed class SocketCommandInterface : IDisposable
     // How long logout waits for an in-flight login task to unwind before force-cleaning up
     // anyway. Logout must never hang on a stuck login.
     private static readonly TimeSpan LogoutLoginTaskTimeout = TimeSpan.FromSeconds(8);
+    // Above the 5 seconds a sent renewal may take and below the 7 seconds the manager waits when stopping.
+    private static readonly TimeSpan StopTimeout = TimeSpan.FromSeconds(6);
     private static readonly string[] Presets = { "all", "recent", "top" };
     private static readonly IReadOnlyList<string> StatusFeatures = PrefillProtocol.Features.Concat(["cacheStatusV2", "addressProbe"]).ToArray();
 
@@ -140,6 +143,14 @@ public sealed class SocketCommandInterface : IDisposable
 
         await _socketServer.StartAsync(cancellationToken);
 
+        Interlocked.Exchange(
+            ref _renewalSaveTimer,
+            _clock.CreateTimer(
+                static state => ((SocketCommandInterface)state!).TrySaveUnsavedRenewal(),
+                this,
+                TimeSpan.FromSeconds(60),
+                TimeSpan.FromSeconds(60)))?.Dispose();
+
         await BroadcastStatusAsync("awaiting-login", "Login required before other commands can be executed");
 
         _progress.OnLog(LogLevel.Info, "Socket command interface started - awaiting login");
@@ -147,10 +158,67 @@ public sealed class SocketCommandInterface : IDisposable
 
     public async Task StopAsync()
     {
-        await _cts.CancelAsync();
-        await _prefillOperation.CancelAllAndWaitAsync();
-        await _socketServer.StopAsync();
+        Interlocked.Exchange(ref _renewalSaveTimer, null)?.Dispose();
+
+        using var stopLimitCts = new CancellationTokenSource();
+        Task stopLimit = Task.Delay(StopTimeout, stopLimitCts.Token);
+        using var renewalWaitCts = new CancellationTokenSource();
+        Task renewalWait = Task.Delay(TimeSpan.FromSeconds(5), renewalWaitCts.Token);
+
+        Task cancel = Task.Run(_cts.CancelAsync);
+        Task prefill = _prefillOperation.CancelAllAndWaitAsync();
+        Task socket = _socketServer.StopAsync();
+        Task? login = Volatile.Read(ref _loginTask);
+        Task drains = login is null
+            ? Task.WhenAll(cancel, prefill, socket)
+            : Task.WhenAll(cancel, prefill, socket, IgnoreFailureAsync(login));
+
+        Task first = await Task.WhenAny(drains, renewalWait);
+        if (first == drains)
+        {
+            await renewalWaitCts.CancelAsync();
+        }
+
+        Task lastSave = Task.Run(TrySaveUnsavedRenewal);
+        await Task.WhenAny(lastSave, stopLimit);
+
+        if (!drains.IsCompleted)
+        {
+            await Task.WhenAny(drains, stopLimit);
+        }
+
+        if (!drains.IsCompleted || !lastSave.IsCompleted)
+        {
+            // The process ends right after this, so Dispose must not block on or release resources held work still uses.
+            _disposed = true;
+            _progress.OnLog(LogLevel.Warning, "Stop limit reached; ending without waiting for unfinished work");
+            return;
+        }
+
+        await drains;
+        await stopLimitCts.CancelAsync();
         _progress.OnLog(LogLevel.Info, "Socket command interface stopped");
+    }
+
+    private void TrySaveUnsavedRenewal()
+    {
+        if (Handlers.UserAccountManager.SaveUnsavedRenewal())
+        {
+            _progress.OnLog(LogLevel.Info, "Saved previously unsaved Epic login renewal");
+        }
+    }
+
+    [SuppressMessage("Usage", "VSTHRD003:Avoid awaiting foreign Tasks", Justification = "The login task belongs to this interface and runs on the thread pool without a synchronization context.")]
+    private static async Task IgnoreFailureAsync(Task task)
+    {
+        try
+        {
+            await task;
+        }
+        catch (Exception)
+        {
+            // A failed sign-in must not make stop fail.
+        }
     }
 
     private async Task<CommandResponse> HandleCommandAsync(CommandRequest request, CancellationToken cancellationToken)
@@ -548,6 +616,7 @@ public sealed class SocketCommandInterface : IDisposable
         var api = new EpicPrefillApi(_authProvider, _progress, _clock);
         long loginGeneration;
         CancellationTokenSource loginCts;
+        CancellationToken stopToken;
         lock (_loginLock)
         {
             if (_api != null) CleanupApiInstance();
@@ -556,7 +625,8 @@ public sealed class SocketCommandInterface : IDisposable
             _isLoggingIn = true;
 
             _loginCts?.Dispose();
-            _loginCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+            stopToken = _cts.Token;
+            _loginCts = CancellationTokenSource.CreateLinkedTokenSource(stopToken);
             loginCts = _loginCts;
             loginGeneration = Interlocked.Increment(ref _loginGeneration);
             _api = api;
@@ -573,7 +643,7 @@ public sealed class SocketCommandInterface : IDisposable
                 else
                 {
                     var accountManager = Handlers.UserAccountManager.LoadFromFile(new ApiConsoleAdapter(_authProvider, _progress), _authProvider);
-                    await accountManager.ImportRefreshTokenAsync(login.RefreshToken, loginCts.Token);
+                    await accountManager.ImportRefreshTokenAsync(login.RefreshToken, stopToken, loginCts.Token);
                     await api.InitializeAsync(loginCts.Token);
                 }
 
@@ -685,19 +755,24 @@ public sealed class SocketCommandInterface : IDisposable
             }
         }
 
-        await _prefillOperation.CancelAllAndWaitAsync(cancellationToken);
-        CleanupApiInstance();
-
-        // Wipe the persisted account file AND its storage.key so the refresh token cannot linger
-        // (or be silently re-decrypted by a later login re-using the same key) after logout.
-        // Session 20260703-221336-2070027597 (RC6): logout previously deleted only the account
-        // file, leaving storage.key on disk - any subsequent login re-persisted a token the SAME
-        // key could still decrypt, making the erase-on-stop/clear-logins policy incomplete.
-        // From here on no sign-in that began before can save its login, however late it ends.
-        lock (Handlers.UserAccountManager.StoreLock)
+        try
         {
-            EraseAccountStore(_progress);
-            Handlers.UserAccountManager.ForgetSignIns();
+            await _prefillOperation.CancelAllAndWaitAsync(cancellationToken);
+            CleanupApiInstance();
+        }
+        finally
+        {
+            // Wipe the persisted account file AND its storage.key so the refresh token cannot linger
+            // (or be silently re-decrypted by a later login re-using the same key) after logout.
+            // Session 20260703-221336-2070027597 (RC6): logout previously deleted only the account
+            // file, leaving storage.key on disk - any subsequent login re-persisted a token the SAME
+            // key could still decrypt, making the erase-on-stop/clear-logins policy incomplete.
+            // From here on no sign-in that began before can save its login, however late it ends.
+            lock (Handlers.UserAccountManager.StoreLock)
+            {
+                EraseAccountStore(_progress);
+                Handlers.UserAccountManager.ForgetSignIns();
+            }
         }
 
         _progress.OnLog(LogLevel.Info, "Logged out");
@@ -1394,6 +1469,7 @@ public sealed class SocketCommandInterface : IDisposable
     {
         if (_disposed) return;
 
+        Interlocked.Exchange(ref _renewalSaveTimer, null)?.Dispose();
         _cts.Cancel();
         _loginCts?.Dispose();
         _prefillOperation.DisposeAsync().AsTask().GetAwaiter().GetResult();

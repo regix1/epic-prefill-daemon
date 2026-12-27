@@ -34,6 +34,19 @@ namespace EpicPrefill
 #pragma warning restore AsyncFixer02
                 };
 
+                // Docker stops a container with this signal. Without a handler the process ends at once.
+                using PosixSignalRegistration stopSignal = PosixSignalRegistration.Create(PosixSignal.SIGTERM, context =>
+                {
+                    context.Cancel = true;
+#pragma warning disable AsyncFixer02 // Posix signal callbacks cannot await asynchronous cancellation.
+#pragma warning disable CA1849
+#pragma warning disable VSTHRD103
+                    cts.Cancel();
+#pragma warning restore VSTHRD103
+#pragma warning restore CA1849
+#pragma warning restore AsyncFixer02
+                });
+
                 if (useTcp)
                 {
                     await DaemonMode.RunTcpAsync(tcpPort, cts.Token);

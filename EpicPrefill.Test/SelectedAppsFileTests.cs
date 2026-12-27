@@ -75,6 +75,53 @@ public sealed class SelectedAppsFileTests
         }
     }
 
+    [Fact]
+    public void RefusedFolder_ThrowsInsteadOfReturningEmptyList()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"epic-selected-apps-{Guid.NewGuid():N}");
+        string folder = Path.Combine(tempRoot, "Config");
+        string path = Path.Combine(folder, "selectedAppsToPrefill.json");
+        Directory.CreateDirectory(tempRoot);
+        Directory.CreateSymbolicLink(folder, folder);
+        try
+        {
+            Exception? refusal = Record.Exception(() => File.ReadAllText(path));
+            Assert.False(refusal is null or FileNotFoundException or DirectoryNotFoundException,
+                $"{path} read as present or missing instead of refused ({refusal?.GetType().Name})");
+
+            Assert.ThrowsAny<IOException>(() => CreateManager().LoadPreviouslySelectedApps(path));
+        }
+        finally
+        {
+            File.Delete(folder);
+            Directory.Delete(tempRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void MissingFolderOrFile_ReturnsEmptyList()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"epic-selected-apps-{Guid.NewGuid():N}");
+        string missingFolderPath = Path.Combine(tempRoot, "missing", "selectedAppsToPrefill.json");
+        string missingFilePath = Path.Combine(tempRoot, "selectedAppsToPrefill.json");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            EpicGamesManager manager = CreateManager();
+            Assert.Empty(manager.LoadPreviouslySelectedApps(missingFolderPath));
+            Assert.Empty(manager.LoadPreviouslySelectedApps(missingFilePath));
+        }
+        finally
+        {
+            Directory.Delete(tempRoot, recursive: true);
+        }
+    }
+
     // Saving and reading the selection use only the console and the fixed file path.
     private static EpicGamesManager CreateManager()
     {
