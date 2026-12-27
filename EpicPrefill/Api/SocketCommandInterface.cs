@@ -427,7 +427,7 @@ public sealed class SocketCommandInterface : IDisposable
                 }
                 loginCts.Dispose();
             }
-        // Always enter the body so finally disposes loginCts; the task outlives the login command.
+            // Always enter the body so finally disposes loginCts; the task outlives the login command.
         }, CancellationToken.None);
 
         return new CommandResponse
