@@ -409,6 +409,47 @@ public sealed class SavedLoginFileTests : IDisposable
         Assert.Null(SavedLoginOutlivesRefusedReadsTests.Load().OauthToken);
     }
 
+    [Theory]
+    [InlineData("login")]
+    [InlineData("provide-auto-login")]
+    public async Task ALogOutClearsTheSignInFailureInStatusAsync(string command)
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        SavedLoginOutlivesRefusedReadsTests.SaveLogin();
+        using var commands = new SocketCommandInterface(0);
+        CommandRequest signIn = command == "login"
+            ? new CommandRequest { Id = "sign-in", Type = command }
+            : await AutoLoginProtocolTests.SavedLoginRequestAsync(commands);
+
+        SavedLoginOutlivesRefusedReadsTests.RefuseFolder();
+        try
+        {
+            CommandResponse started = await DaemonCommandTests.SendAsync(commands, signIn);
+            Assert.True(started.Success, started.Error);
+            DateTime limit = DateTime.UtcNow.AddSeconds(10);
+            StatusData failed;
+            while ((failed = Assert.IsType<StatusData>(
+                (await DaemonCommandTests.SendAsync(commands, new CommandRequest { Id = "status", Type = "status" })).Data)).IsLoggingIn)
+            {
+                Assert.True(DateTime.UtcNow < limit, "the sign-in did not end");
+                await Task.Delay(10);
+            }
+            Assert.Equal("login-file-unreadable", failed.SignInFailure);
+        }
+        finally
+        {
+            SavedLoginOutlivesRefusedReadsTests.OpenFolder();
+        }
+
+        CommandResponse loggedOut = await DaemonCommandTests.SendAsync(commands, new CommandRequest { Id = "logout", Type = "logout" });
+        Assert.True(loggedOut.Success, loggedOut.Error);
+
+        StatusData after = Assert.IsType<StatusData>(
+            (await DaemonCommandTests.SendAsync(commands, new CommandRequest { Id = "status-after", Type = "status" })).Data);
+        Assert.Null(after.SignInFailure);
+    }
+
     // A saved login whose access has run out, in an account manager that asks the given service.
     internal static UserAccountManager LoadRunOut(string refreshToken, RenewingEpic epic)
     {

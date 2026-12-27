@@ -200,11 +200,8 @@ namespace EpicPrefill.Handlers
             {
                 if (_token == null) { return; }
                 _token.ExpiresAt = DateTime.UtcNow;
-                lock (StoreLock)
-                {
-                    // When this save fails too, a login kept from an earlier failed save must also say that it expired.
-                    Save(_token, _unsavedRenewal?.RefreshToken == _token.RefreshToken ? _token.RefreshToken : null);
-                }
+                // Keep this expired copy in memory if the write fails so the next load does not reuse the file's token.
+                Save(_token, _token.RefreshToken);
             }
         }
 
@@ -410,8 +407,8 @@ namespace EpicPrefill.Handlers
 
         /// <param name="token">The login to save.</param>
         /// <param name="sentRefreshToken">
-        /// The refresh token this login was renewed with, which the file still holds when the save fails. Null for a login
-        /// that is no renewal: only a renewed login is kept for the next account manager.
+        /// The refresh token the file still holds when the save fails (the token that was renewed, or the refused token
+        /// being marked expired). Null for a sign-in that must not stay in memory after a failed save.
         /// </param>
         private void Save(OauthToken token, string sentRefreshToken = null)
         {
@@ -494,7 +491,12 @@ namespace EpicPrefill.Handlers
                         ? TokenStorageEncryption.Decrypt(rawContent)
                         : rawContent;
 
-                    return JsonSerializer.Deserialize(json, SerializationContext.Default.OauthToken);
+                    OauthToken stored = JsonSerializer.Deserialize(json, SerializationContext.Default.OauthToken);
+                    if (_unsavedRenewal is { } renewal && renewal.FileRefreshToken == stored?.RefreshToken)
+                    {
+                        return JsonSerializer.Deserialize(renewal.Json, SerializationContext.Default.OauthToken);
+                    }
+                    return stored;
                 }
                 catch (Exception ex) when (ex is CryptographicException or FormatException)
                 {

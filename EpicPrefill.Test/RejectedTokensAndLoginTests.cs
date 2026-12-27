@@ -290,6 +290,90 @@ public sealed class RejectedTokensAndLoginTests : IDisposable
             "Login failed even after the second attempt saved a valid token: " + string.Join("; ", failures));
     }
 
+    [Fact]
+    public void ExpireTokenDuringRefusedWriteStillMarksReloadedTokenExpired()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        const string refreshToken = "expired-on-refused-disk-refresh";
+        SeedUnexpiredToken("refused-access-token", refreshToken);
+        UserAccountManager session = UserAccountManager.LoadFromFile(
+            ConcurrentPrefillTests.CreateConsole(),
+            new LogoutClearsOAuthTokenTests.NeverCalledAuthProvider());
+        Assert.False(session.OauthTokenIsExpired());
+
+        try
+        {
+            Exception? failure;
+            SavedLoginOutlivesRefusedReadsTests.RefuseFolder();
+            try
+            {
+                failure = Record.Exception(session.ExpireToken);
+            }
+            finally
+            {
+                SavedLoginOutlivesRefusedReadsTests.OpenFolder();
+            }
+
+            Assert.IsAssignableFrom<IOException>(failure);
+            UserAccountManager next = UserAccountManager.LoadFromFile(
+                ConcurrentPrefillTests.CreateConsole(),
+                new LogoutClearsOAuthTokenTests.NeverCalledAuthProvider());
+            Assert.Equal(refreshToken, next.OauthToken?.RefreshToken);
+            Assert.True(next.OauthTokenIsExpired());
+        }
+        finally
+        {
+            lock (UserAccountManager.StoreLock)
+            {
+                UserAccountManager.ForgetSignIns();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task TryReadStoredTokenReportsExpiryOfUnsavedRenewalAsync()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        const string originalRefresh = "status-saved-refresh";
+        const string renewedRefresh = "status-renewed-refresh";
+        DateTime originalRefreshExpiry = DateTime.UtcNow.AddDays(10);
+        OauthToken initial = new OauthToken
+        {
+            AccessToken = "access-of-" + originalRefresh,
+            ExpiresAt = DateTime.UtcNow.AddHours(-1),
+            RefreshToken = originalRefresh,
+            RefreshTokenExpiresAt = originalRefreshExpiry,
+            DisplayName = "account-name",
+            AccountId = "account-id"
+        };
+        File.WriteAllText(AccountPath, JsonSerializer.Serialize(initial, SerializationContext.Default.OauthToken));
+
+        try
+        {
+            using var epic = new SavedLoginFileTests.RenewingEpic(renewedRefresh);
+            UserAccountManager account = UserAccountManager.LoadFromFile(
+                ConcurrentPrefillTests.CreateConsole(),
+                new RefusedSignInTests.AuthCodes());
+            await SavedLoginFileTests.FailToSaveTheRenewalAsync(account, epic);
+
+            OauthToken stored = UserAccountManager.TryReadStoredToken();
+
+            Assert.NotNull(stored);
+            Assert.Equal(renewedRefresh, stored.RefreshToken);
+            Assert.True(stored.RefreshTokenExpiresAt > originalRefreshExpiry.AddDays(10));
+            Assert.True(stored.ExpiresAt > DateTime.UtcNow.AddHours(1));
+        }
+        finally
+        {
+            lock (UserAccountManager.StoreLock)
+            {
+                UserAccountManager.ForgetSignIns();
+            }
+        }
+    }
+
     private static async Task RunRetryCaseAsync(
         string caseName,
         OauthToken? initialToken,
