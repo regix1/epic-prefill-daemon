@@ -486,7 +486,7 @@ public sealed class SocketServer : IAsyncDisposable
             RequestCancellation();
             Stream.Dispose();
             try { Socket.Shutdown(SocketShutdown.Both); }
-            catch (SocketException) { /* Socket already disconnected */ }
+            catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { /* Socket already disconnected or closed */ }
             Socket.Dispose();
             SendLock.Dispose();
             CancellationTokenSource.Dispose();

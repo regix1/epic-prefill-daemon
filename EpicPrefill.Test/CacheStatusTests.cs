@@ -625,7 +625,7 @@ public sealed class CacheStatusTests
             .GetMethod("HandleCommandAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
             .Invoke(commands, new object[] { request, CancellationToken.None })!;
 
-    private static int GetUnusedTcpPort()
+    internal static int GetUnusedTcpPort()
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
