@@ -407,6 +407,12 @@ namespace EpicPrefill.Handlers
                 }
                 catch (Exception ex) when (ex is CryptographicException or FormatException or JsonException)
                 {
+                    if (_unsavedRenewal is { } unsavedRenewal)
+                    {
+                        // Keep the damaged file so SaveUnsavedRenewal can overwrite it on the next retry.
+                        accountManager.OauthToken = JsonSerializer.Deserialize(unsavedRenewal.Json, SerializationContext.Default.OauthToken);
+                        return accountManager;
+                    }
                     // Store was encrypted under a key this container cannot reproduce
                     // (pre-key-file build, or lost key file), or a stopped write left it cut off or empty. Discard and
                     // start fresh - the user must log in again once; afterwards the key travels with the volume.
@@ -476,25 +482,27 @@ namespace EpicPrefill.Handlers
                     return false;
                 }
 
-                OauthToken stored;
                 try
                 {
                     string rawContent = File.ReadAllText(AppConfig.AccountSettingsStorePath).Trim();
                     string json = TokenStorageEncryption.IsEncrypted(rawContent)
                         ? TokenStorageEncryption.Decrypt(rawContent)
                         : rawContent;
-                    stored = JsonSerializer.Deserialize(json, SerializationContext.Default.OauthToken);
+                    OauthToken stored = JsonSerializer.Deserialize(json, SerializationContext.Default.OauthToken);
+                    if (stored?.RefreshToken != renewal.FileRefreshToken)
+                    {
+                        // Another login replaced the file on disk, so this renewal is no longer the current account.
+                        _unsavedRenewal = null;
+                        return false;
+                    }
+                }
+                catch (Exception ex) when (ex is CryptographicException or FormatException or JsonException)
+                {
+                    // A damaged file or replaced key holds no newer login; overwrite it with the renewal below.
                 }
                 catch (Exception)
                 {
                     // Keep the renewal for the next try; callers run on a timer or at stop and must not throw or repeat log lines.
-                    return false;
-                }
-
-                if (stored?.RefreshToken != renewal.FileRefreshToken)
-                {
-                    // Another login replaced the file on disk, so this renewal is no longer the current account.
-                    _unsavedRenewal = null;
                     return false;
                 }
 
@@ -617,6 +625,11 @@ namespace EpicPrefill.Handlers
                 }
                 catch (Exception ex) when (ex is CryptographicException or FormatException)
                 {
+                    if (_unsavedRenewal is { } unsavedRenewal)
+                    {
+                        // Keep the damaged file so SaveUnsavedRenewal can overwrite it on the next retry.
+                        return JsonSerializer.Deserialize(unsavedRenewal.Json, SerializationContext.Default.OauthToken);
+                    }
                     // Store was encrypted under a key this container cannot reproduce, or its text was cut off. Discard the
                     // stale file so a subsequent LoadFromFile() self-heals instead of failing again.
                     try
@@ -636,6 +649,11 @@ namespace EpicPrefill.Handlers
                 }
                 catch (JsonException)
                 {
+                    if (_unsavedRenewal is { } unsavedRenewal)
+                    {
+                        // Keep the damaged file so SaveUnsavedRenewal can overwrite it on the next retry.
+                        return JsonSerializer.Deserialize(unsavedRenewal.Json, SerializationContext.Default.OauthToken);
+                    }
                     // Decrypted (or plaintext) content is not valid/current-schema JSON - e.g. a corrupt
                     // write or a store from an older schema version. Discard the stale file so a
                     // subsequent LoadFromFile() self-heals instead of failing again.

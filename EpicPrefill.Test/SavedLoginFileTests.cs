@@ -26,7 +26,14 @@ public sealed class SavedLoginFileTests : IDisposable
     // Holds the real Config folder aside until it is disposed.
     private readonly SavedLoginOutlivesRefusedReadsTests _emptyConfig = new();
 
-    public void Dispose() => _emptyConfig.Dispose();
+    public void Dispose()
+    {
+        lock (UserAccountManager.StoreLock)
+        {
+            UserAccountManager.ForgetSignIns();
+        }
+        _emptyConfig.Dispose();
+    }
 
     // The folder in the file's place makes the delete itself fail on every system.
     [Fact]
