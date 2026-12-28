@@ -145,6 +145,13 @@ public sealed class SavedLoginOutlivesRefusedReadsTests : IDisposable
 
         JsonElement ending = await SignInFailureAsync(command, RefuseKey, OpenKey);
 
+        if (command == "login")
+        {
+            Assert.Equal("logged-in", ending.GetProperty("state").GetString());
+            Assert.False(ending.TryGetProperty("errorCode", out _), ending.GetRawText());
+            return;
+        }
+
         Assert.Equal("login-failed", ending.GetProperty("errorCode").GetString());
         Assert.False(ending.TryGetProperty("reasonCode", out _), ending.GetRawText());
     }
@@ -267,7 +274,7 @@ public sealed class SavedLoginOutlivesRefusedReadsTests : IDisposable
         Directory.Move(Folder + ".moved", Folder);
     }
 
-    private static void RefuseKey()
+    internal static void RefuseKey()
     {
         File.Move(KeyPath, KeyPath + ".moved");
         File.CreateSymbolicLink(KeyPath, KeyPath);
@@ -275,7 +282,7 @@ public sealed class SavedLoginOutlivesRefusedReadsTests : IDisposable
     }
 
     // The link stands for the key file, so a daemon that deleted the link deleted the key.
-    private static void OpenKey()
+    internal static void OpenKey()
     {
         if (new FileInfo(KeyPath).LinkTarget is null)
         {

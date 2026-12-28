@@ -395,7 +395,14 @@ namespace EpicPrefill.Handlers
                         ansiConsole.LogMarkupLine("Migrating account credentials to encrypted storage...");
                         accountManager.OauthToken = JsonSerializer.Deserialize(rawContent, SerializationContext.Default.OauthToken);
                         // Not a new login, so it does not count as one that was saved.
-                        WriteStore(JsonSerializer.Serialize(accountManager.OauthToken, SerializationContext.Default.OauthToken));
+                        try
+                        {
+                            WriteStore(JsonSerializer.Serialize(accountManager.OauthToken, SerializationContext.Default.OauthToken));
+                        }
+                        catch (Exception ex)
+                        {
+                            ansiConsole.LogMarkupLine($"Could not save migrated account credentials ({ex.GetType().Name}); continuing with the login in memory.");
+                        }
                     }
                 }
                 catch (Exception ex) when (ex is CryptographicException or FormatException or JsonException)
