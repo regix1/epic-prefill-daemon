@@ -171,7 +171,7 @@ public sealed class SocketCommandInterface : IDisposable
         Task? login = Volatile.Read(ref _loginTask);
         Task drains = login is null
             ? Task.WhenAll(cancel, prefill, socket)
-            : Task.WhenAll(cancel, prefill, socket, IgnoreFailureAsync(login));
+            : Task.WhenAll(cancel, prefill, socket, Task.WhenAny(login));
 
         Task first = await Task.WhenAny(drains, renewalWait);
         if (first == drains)
@@ -205,19 +205,6 @@ public sealed class SocketCommandInterface : IDisposable
         if (Handlers.UserAccountManager.SaveUnsavedRenewal())
         {
             _progress.OnLog(LogLevel.Info, "Saved previously unsaved Epic login renewal");
-        }
-    }
-
-    [SuppressMessage("Usage", "VSTHRD003:Avoid awaiting foreign Tasks", Justification = "The login task belongs to this interface and runs on the thread pool without a synchronization context.")]
-    private static async Task IgnoreFailureAsync(Task task)
-    {
-        try
-        {
-            await task;
-        }
-        catch (Exception)
-        {
-            // A failed sign-in must not make stop fail.
         }
     }
 

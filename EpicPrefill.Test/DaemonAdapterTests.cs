@@ -485,7 +485,7 @@ public sealed class DaemonAdapterTests
         }
     }
 
-    private static async Task WriteCommandAsync(NetworkStream stream, CommandRequest request)
+    internal static async Task WriteCommandAsync(NetworkStream stream, CommandRequest request)
     {
         var payload = JsonSerializer.SerializeToUtf8Bytes(
             request,
@@ -495,7 +495,7 @@ public sealed class DaemonAdapterTests
         await stream.FlushAsync();
     }
 
-    private static async Task<CommandResponse> ReadResponseAsync(NetworkStream stream)
+    internal static async Task<CommandResponse> ReadResponseAsync(NetworkStream stream)
     {
         while (true)
         {

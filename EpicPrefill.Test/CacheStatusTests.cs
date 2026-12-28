@@ -426,7 +426,7 @@ public sealed class CacheStatusTests
             using var client = new TcpClient();
             await client.ConnectAsync(IPAddress.Loopback, port);
             var stream = client.GetStream();
-            await WriteCommandAsync(stream, new CommandRequest
+            await DaemonAdapterTests.WriteCommandAsync(stream, new CommandRequest
             {
                 Id = "cache-status",
                 Type = "check-cache-status",
@@ -637,16 +637,6 @@ public sealed class CacheStatusTests
         {
             listener.Stop();
         }
-    }
-
-    private static async Task WriteCommandAsync(NetworkStream stream, CommandRequest request)
-    {
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(
-            request,
-            DaemonSerializationContext.Default.CommandRequest);
-        await stream.WriteAsync(BitConverter.GetBytes(bytes.Length));
-        await stream.WriteAsync(bytes);
-        await stream.FlushAsync();
     }
 
     internal static async Task<JsonDocument> ReadJsonFrameAsync(NetworkStream stream)

@@ -150,11 +150,11 @@ public sealed class StopSignalTests
             await client.ConnectAsync(IPAddress.Loopback, port);
             NetworkStream stream = client.GetStream();
 
-            await WriteCommandAsync(stream, new CommandRequest { Id = "status", Type = "status" });
-            CommandResponse statusReply = await ReadResponseAsync(stream).WaitAsync(TimeSpan.FromSeconds(5));
+            await DaemonAdapterTests.WriteCommandAsync(stream, new CommandRequest { Id = "status", Type = "status" });
+            CommandResponse statusReply = await DaemonAdapterTests.ReadResponseAsync(stream).WaitAsync(TimeSpan.FromSeconds(5));
             string instanceId = JsonSerializer.SerializeToElement(statusReply.Data).GetProperty("daemonInstanceId").GetString()!;
 
-            await WriteCommandAsync(stream, new CommandRequest
+            await DaemonAdapterTests.WriteCommandAsync(stream, new CommandRequest
             {
                 Id = "held-prefill",
                 Type = "prefill",
@@ -167,7 +167,7 @@ public sealed class StopSignalTests
             });
             await prefillEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-            await WriteCommandAsync(stream, new CommandRequest
+            await DaemonAdapterTests.WriteCommandAsync(stream, new CommandRequest
             {
                 Id = "held-command",
                 Type = "check-cache-status",
@@ -228,31 +228,6 @@ public sealed class StopSignalTests
             string targetSubDir = Path.Combine(destinationDir, dirName);
             Directory.CreateDirectory(targetSubDir);
             CopyDirectoryExcluding(subDir, targetSubDir, string.Empty);
-        }
-    }
-
-    private static async Task WriteCommandAsync(NetworkStream stream, CommandRequest request)
-    {
-        byte[] serialized = JsonSerializer.SerializeToUtf8Bytes(
-            request,
-            DaemonSerializationContext.Default.CommandRequest);
-        await stream.WriteAsync(BitConverter.GetBytes(serialized.Length));
-        await stream.WriteAsync(serialized);
-        await stream.FlushAsync();
-    }
-
-    private static async Task<CommandResponse> ReadResponseAsync(NetworkStream stream)
-    {
-        while (true)
-        {
-            using JsonDocument frame = await CacheStatusTests.ReadJsonFrameAsync(stream);
-            if (frame.RootElement.TryGetProperty("type", out _))
-            {
-                continue;
-            }
-
-            return frame.RootElement.Deserialize(DaemonSerializationContext.Default.CommandResponse)
-                ?? throw new InvalidOperationException("Response frame was empty.");
         }
     }
 }
