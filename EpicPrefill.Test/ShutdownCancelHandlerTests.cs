@@ -44,7 +44,7 @@ public sealed class ShutdownCancelHandlerTests
             $"Expected {totalCalls} guarded .Cancel() call(s), found {totalGuarded}; unguarded: {string.Join(", ", unguardedLines)}");
     }
 
-    private static string FindSourceFile(string relativePath)
+    internal static string FindSourceFile(string relativePath)
     {
         for (DirectoryInfo? dir = new(AppContext.BaseDirectory); dir != null; dir = dir.Parent)
         {
