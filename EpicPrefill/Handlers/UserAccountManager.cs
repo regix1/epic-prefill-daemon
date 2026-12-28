@@ -44,6 +44,9 @@ namespace EpicPrefill.Handlers
         // third only adds another full request timeout when that host is down.
         private const int MaxRetries = 2;
 
+        // Random bytes avoid compression hiding a zero-filled reservation; 64 KB comfortably holds the encrypted login.
+        private const int ReservedBytes = 64 * 1024;
+
         //TODO this should probably be private
         public OauthToken OauthToken
         {
@@ -93,87 +96,103 @@ namespace EpicPrefill.Handlers
                     lock (_tokenLock) { generation = _generation; }
                     string sentRefreshToken = null;
                     OauthToken token = null;
+                    await using FileStream reserved = RefreshTokenIsExpired() switch
+                    {
+                        false => ReserveStore(),
+                        true => null
+                    };
                     try
                     {
-                        Dictionary<string, string> requestParams = await BuildRequestParamsAsync(interactive, cancellationToken);
-                        requestParams.TryGetValue("refresh_token", out sentRefreshToken);
-
-                        // Epic does not accept a refresh token twice, so the answer to a renewal that was sent must be
-                        // kept: a cancel gives it 5 more seconds. Not longer, because a log out and a cancel of the
-                        // sign-in wait 8 seconds for this method to end.
-                        using var renewalEnd = new CancellationTokenSource();
-                        using CancellationTokenRegistration callerCancel = cancellationToken.Register(() => renewalEnd.CancelAfter(TimeSpan.FromSeconds(5)));
-                        cancellationToken.ThrowIfCancellationRequested();
-                        CancellationToken requestToken = sentRefreshToken == null ? cancellationToken : renewalEnd.Token;
-
-                        var authUri = new Uri($"https://{OauthHost}/account/api/oauth/token");
-                        using var request = new HttpRequestMessage(HttpMethod.Post, authUri);
-                        request.Headers.Authorization = BasicAuthentication.ToAuthenticationHeader(BasicUsername, BasicPassword);
-                        request.Content = new FormUrlEncodedContent(requestParams);
-
-                        using var response = await _client.SendAsync(
-                            request,
-                            HttpCompletionOption.ResponseContentRead,
-                            requestToken);
-
-                        if (!response.IsSuccessStatusCode)
+                        try
                         {
-                            string errorBody = await response.Content.ReadAsStringAsync(requestToken);
-                            CheckForCorrectiveAction(errorBody);
-                            // A 403 can also refuse the address, which a new code would not change, so the error code decides.
-                            refreshTokenRefused = response.StatusCode == System.Net.HttpStatusCode.Forbidden && NamesRefusedRefreshToken(errorBody);
-                            // Not a corrective action - throw generic HTTP error
-                            response.EnsureSuccessStatusCode();
+                            Dictionary<string, string> requestParams = await BuildRequestParamsAsync(interactive, cancellationToken);
+                            requestParams.TryGetValue("refresh_token", out sentRefreshToken);
+
+                            // Epic does not accept a refresh token twice, so the answer to a renewal that was sent must be
+                            // kept: a cancel gives it 5 more seconds. Not longer, because a log out and a cancel of the
+                            // sign-in wait 8 seconds for this method to end.
+                            using var renewalEnd = new CancellationTokenSource();
+                            using CancellationTokenRegistration callerCancel = cancellationToken.Register(() => renewalEnd.CancelAfter(TimeSpan.FromSeconds(5)));
+                            cancellationToken.ThrowIfCancellationRequested();
+                            CancellationToken requestToken = sentRefreshToken == null ? cancellationToken : renewalEnd.Token;
+
+                            var authUri = new Uri($"https://{OauthHost}/account/api/oauth/token");
+                            using var request = new HttpRequestMessage(HttpMethod.Post, authUri);
+                            request.Headers.Authorization = BasicAuthentication.ToAuthenticationHeader(BasicUsername, BasicPassword);
+                            request.Content = new FormUrlEncodedContent(requestParams);
+
+                            using var response = await _client.SendAsync(
+                                request,
+                                HttpCompletionOption.ResponseContentRead,
+                                requestToken);
+
+                            if (!response.IsSuccessStatusCode)
+                            {
+                                string errorBody = await response.Content.ReadAsStringAsync(requestToken);
+                                CheckForCorrectiveAction(errorBody);
+                                // A 403 can also refuse the address, which a new code would not change, so the error code decides.
+                                refreshTokenRefused = response.StatusCode == System.Net.HttpStatusCode.Forbidden && NamesRefusedRefreshToken(errorBody);
+                                // Not a corrective action - throw generic HTTP error
+                                response.EnsureSuccessStatusCode();
+                            }
+
+                            using Stream responseStream = await response.Content.ReadAsStreamAsync(requestToken);
+                            token = await JsonSerializer.DeserializeAsync(
+                                responseStream,
+                                SerializationContext.Default.OauthToken,
+                                requestToken);
+
+                            if (token == null) { throw new EpicLoginException("auth-lost"); }
+                        }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (EpicLoginException)
+                        {
+                            // Don't retry corrective action errors - they require user action
+                            throw;
+                        }
+                        catch (Exception e)
+                        {
+                            if (!interactive && e is HttpRequestException { StatusCode: System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden })
+                            {
+                                throw new EpicLoginException("auth-lost");
+                            }
+                            FileLogger.LogExceptionNoStackTrace("Epic token exchange failed", e);
+                            // If the login failed due to a bad request then we'll clear out the existing token and try again
+                            if (refreshTokenRefused || e is HttpRequestException { StatusCode: System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.Unauthorized })
+                            {
+                                OauthToken = null;
+                            }
+                            // A renewal goes on after a cancel, so it can also fail after one.
+                            cancellationToken.ThrowIfCancellationRequested();
+                            if (!interactive) { throw; }
                         }
 
-                        using Stream responseStream = await response.Content.ReadAsStreamAsync(requestToken);
-                        token = await JsonSerializer.DeserializeAsync(
-                            responseStream,
-                            SerializationContext.Default.OauthToken,
-                            requestToken);
-
-                        if (token == null) { throw new EpicLoginException("auth-lost"); }
-                    }
-                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                    {
-                        throw;
-                    }
-                    catch (EpicLoginException)
-                    {
-                        // Don't retry corrective action errors - they require user action
-                        throw;
-                    }
-                    catch (Exception e)
-                    {
-                        if (!interactive && e is HttpRequestException { StatusCode: System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden })
+                        // Outside the catch above: a save that fails says nothing about the login, so no other code is asked for.
+                        if (token != null)
                         {
-                            throw new EpicLoginException("auth-lost");
+                            lock (_tokenLock)
+                            {
+                                // The refresh token of a renewal is spent, so the new login counts even when its save fails,
+                                // and it is saved even when its session ended meanwhile.
+                                bool sessionEnded = generation != _generation;
+                                if (sentRefreshToken != null && !sessionEnded) { _token = token; }
+                                if (sentRefreshToken != null || !sessionEnded) { Save(token, sentRefreshToken, sentRefreshToken == null ? null : reserved); }
+                                if (sessionEnded) { throw new EpicLoginException("Account changed during authentication."); }
+                                _token = token;
+                            }
+                            if (sentRefreshToken != null) { cancellationToken.ThrowIfCancellationRequested(); }
                         }
-                        FileLogger.LogExceptionNoStackTrace("Epic token exchange failed", e);
-                        // If the login failed due to a bad request then we'll clear out the existing token and try again
-                        if (refreshTokenRefused || e is HttpRequestException { StatusCode: System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.Unauthorized })
-                        {
-                            OauthToken = null;
-                        }
-                        // A renewal goes on after a cancel, so it can also fail after one.
-                        cancellationToken.ThrowIfCancellationRequested();
-                        if (!interactive) { throw; }
                     }
-
-                    // Outside the catch above: a save that fails says nothing about the login, so no other code is asked for.
-                    if (token != null)
+                    finally
                     {
-                        lock (_tokenLock)
+                        if (reserved != null)
                         {
-                            // The refresh token of a renewal is spent, so the new login counts even when its save fails,
-                            // and it is saved even when its session ended meanwhile.
-                            bool sessionEnded = generation != _generation;
-                            if (sentRefreshToken != null && !sessionEnded) { _token = token; }
-                            if (sentRefreshToken != null || !sessionEnded) { Save(token, sentRefreshToken); }
-                            if (sessionEnded) { throw new EpicLoginException("Account changed during authentication."); }
-                            _token = token;
+                            await reserved.DisposeAsync();
+                            if (File.Exists(reserved.Name)) { File.Delete(reserved.Name); }
                         }
-                        if (sentRefreshToken != null) { cancellationToken.ThrowIfCancellationRequested(); }
                     }
 
                     retryCount++;
@@ -410,7 +429,8 @@ namespace EpicPrefill.Handlers
         /// The refresh token the file still holds when the save fails (the token that was renewed, or the refused token
         /// being marked expired). Null for a sign-in that must not stay in memory after a failed save.
         /// </param>
-        private void Save(OauthToken token, string sentRefreshToken = null)
+        /// <param name="reserved">Open reservation stream to overwrite and move over the login file, or null.</param>
+        private void Save(OauthToken token, string sentRefreshToken = null, FileStream reserved = null)
         {
             if (_save != null) { _save(token); return; }
             string json = JsonSerializer.Serialize(token, SerializationContext.Default.OauthToken);
@@ -419,7 +439,7 @@ namespace EpicPrefill.Handlers
                 if (_signIn < _lastLogOut || _signIn < _lastSaved) { throw new EpicLoginException("Account changed during authentication."); }
                 try
                 {
-                    WriteStore(json);
+                    WriteStore(json, reserved);
                 }
                 catch when (sentRefreshToken != null)
                 {
@@ -500,23 +520,61 @@ namespace EpicPrefill.Handlers
         /// <summary>True when a login was saved after the last log out. Read under <see cref="StoreLock"/>.</summary>
         internal static bool SavedSinceLogOut => _lastSaved > _lastLogOut;
 
-        private static void WriteStore(string json)
+        private FileStream ReserveStore()
         {
-            var encrypted = TokenStorageEncryption.Encrypt(json);
-            var temporary = AppConfig.AccountSettingsStorePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            if (_save != null) { return null; }
+            string path = AppConfig.AccountSettingsStorePath + "." + _signIn + ".reserved";
+            var stream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
             try
             {
-                using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                stream.Write(RandomNumberGenerator.GetBytes(ReservedBytes));
+                stream.Flush(true);
+                // The key file needs space too, so it is there before the request.
+                lock (StoreLock)
                 {
+                    if (_signIn >= _lastLogOut) { TokenStorageEncryption.Encrypt(string.Empty); }
+                }
+                TokenStorageEncryption.SetRestrictivePermissions(path);
+                return stream;
+            }
+            catch
+            {
+                stream.Dispose();
+                if (File.Exists(path)) { File.Delete(path); }
+                throw;
+            }
+        }
+
+        private static void WriteStore(string json, FileStream reserved = null)
+        {
+            string temporary = reserved?.Name ?? AppConfig.AccountSettingsStorePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            bool moved = false;
+            try
+            {
+                string encrypted = TokenStorageEncryption.Encrypt(json);
+                byte[] bytes = Encoding.UTF8.GetBytes(encrypted);
+                if (reserved != null)
+                {
+                    reserved.Position = 0;
+                    reserved.Write(bytes);
+                    reserved.SetLength(bytes.Length);
+                    reserved.Flush(true);
+                    reserved.Dispose();
+                }
+                else
+                {
+                    using var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None);
                     TokenStorageEncryption.SetRestrictivePermissions(temporary);
-                    stream.Write(System.Text.Encoding.UTF8.GetBytes(encrypted));
+                    stream.Write(bytes);
                     stream.Flush(true);
                 }
                 File.Move(temporary, AppConfig.AccountSettingsStorePath, true);
+                moved = true;
             }
             finally
             {
-                if (File.Exists(temporary)) { File.Delete(temporary); }
+                reserved?.Dispose();
+                if (!moved && File.Exists(temporary)) { File.Delete(temporary); }
             }
             TokenStorageEncryption.SetRestrictivePermissions(AppConfig.AccountSettingsStorePath);
         }
@@ -633,41 +691,54 @@ namespace EpicPrefill.Handlers
                     })
                     : default;
                 cancellationToken.ThrowIfCancellationRequested();
-                CancellationToken requestToken = stopToken.CanBeCanceled ? renewalEnd.Token : cancellationToken;
-
-                var authUri = new Uri($"https://{OauthHost}/account/api/oauth/token");
-                using var request = new HttpRequestMessage(HttpMethod.Post, authUri);
-                request.Headers.Authorization = BasicAuthentication.ToAuthenticationHeader(BasicUsername, BasicPassword);
-                request.Content = new FormUrlEncodedContent(requestParams);
-
-                using var response = await _client.SendAsync(request, HttpCompletionOption.ResponseContentRead, requestToken);
-
-                if (!response.IsSuccessStatusCode)
+                FileStream reserved = ReserveStore();
+                try
                 {
-                    var errorBody = await response.Content.ReadAsStringAsync(requestToken);
-                    CheckForCorrectiveAction(errorBody);
-                    if (response.StatusCode is System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+                    cancellationToken.ThrowIfCancellationRequested();
+                    CancellationToken requestToken = stopToken.CanBeCanceled ? renewalEnd.Token : cancellationToken;
+
+                    var authUri = new Uri($"https://{OauthHost}/account/api/oauth/token");
+                    using var request = new HttpRequestMessage(HttpMethod.Post, authUri);
+                    request.Headers.Authorization = BasicAuthentication.ToAuthenticationHeader(BasicUsername, BasicPassword);
+                    request.Content = new FormUrlEncodedContent(requestParams);
+
+                    using var response = await _client.SendAsync(request, HttpCompletionOption.ResponseContentRead, requestToken);
+
+                    if (!response.IsSuccessStatusCode)
                     {
-                        throw new EpicLoginException("Headless login failed - the supplied refresh token was rejected by Epic.");
+                        var errorBody = await response.Content.ReadAsStringAsync(requestToken);
+                        CheckForCorrectiveAction(errorBody);
+                        if (response.StatusCode is System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+                        {
+                            throw new EpicLoginException("Headless login failed - the supplied refresh token was rejected by Epic.");
+                        }
+                        throw new EpicLoginException($"Headless login failed - Epic answered HTTP {(int)response.StatusCode}. Try again in a few moments.");
                     }
-                    throw new EpicLoginException($"Headless login failed - Epic answered HTTP {(int)response.StatusCode}. Try again in a few moments.");
+
+                    using var responseStream = await response.Content.ReadAsStreamAsync(requestToken);
+                    var token = await JsonSerializer.DeserializeAsync(responseStream, SerializationContext.Default.OauthToken, requestToken);
+
+                    if (token == null)
+                    {
+                        throw new EpicLoginException("Headless login failed - Epic returned an empty token response.");
+                    }
+
+                    lock (_tokenLock)
+                    {
+                        if (generation != _generation) { throw new EpicLoginException("Account changed during authentication."); }
+                        Save(token, reserved: reserved);
+                        _token = token;
+                    }
+                    cancellationToken.ThrowIfCancellationRequested();
                 }
-
-                using var responseStream = await response.Content.ReadAsStreamAsync(requestToken);
-                var token = await JsonSerializer.DeserializeAsync(responseStream, SerializationContext.Default.OauthToken, requestToken);
-
-                if (token == null)
+                finally
                 {
-                    throw new EpicLoginException("Headless login failed - Epic returned an empty token response.");
+                    if (reserved != null)
+                    {
+                        await reserved.DisposeAsync();
+                        if (File.Exists(reserved.Name)) { File.Delete(reserved.Name); }
+                    }
                 }
-
-                lock (_tokenLock)
-                {
-                    if (generation != _generation) { throw new EpicLoginException("Account changed during authentication."); }
-                    Save(token);
-                    _token = token;
-                }
-                cancellationToken.ThrowIfCancellationRequested();
             }
             finally { _loginLock.Release(); }
         }

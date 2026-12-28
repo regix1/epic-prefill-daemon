@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
@@ -119,11 +120,14 @@ public sealed class SavedLoginFileTests : IDisposable
             if (refused) { SavedLoginOutlivesRefusedReadsTests.OpenFolder(); }
             refused = false;
         }
+        epic.Answering = () =>
+        {
+            SavedLoginOutlivesRefusedReadsTests.RefuseFolder();
+            refused = true;
+        };
         using var library = new EpicWithGames(games, libraryRead: () =>
         {
             account.OauthToken.ExpiresAt = DateTime.UtcNow.AddHours(-1);
-            SavedLoginOutlivesRefusedReadsTests.RefuseFolder();
-            refused = true;
         }, secondGameAskedFor: OpenOnce);
         using SocketCommandInterface commands = SignedIn(account, library);
         await StartRunAsync(commands, "works");
@@ -158,6 +162,330 @@ public sealed class SavedLoginFileTests : IDisposable
         Assert.True(IsActive(commands, "works"), "the other run ended");
         await AssertSignedInAsync(commands);
         Assert.Equal("game-renewed", SavedLoginOutlivesRefusedReadsTests.Load().OauthToken?.RefreshToken);
+    }
+
+    [Fact]
+    public async Task ARenewalWithARefusedFolderSendsNothingAndSurvivesRestartAsync()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        using var epic = new RenewingEpic("restart-renewed");
+        UserAccountManager account = LoadRunOut("restart-saved", epic);
+
+        Exception? failure = await SignInWithARefusedFolderAsync(account);
+
+        IOException ioFailure = Assert.IsAssignableFrom<IOException>(failure);
+        Assert.Contains(AppConfig.ConfigDir, ioFailure.Message, StringComparison.Ordinal);
+        Assert.Empty(epic.SentTokens);
+        Assert.Empty(Directory.GetFiles(AppConfig.ConfigDir, "*.reserved"));
+
+        lock (UserAccountManager.StoreLock)
+        {
+            UserAccountManager.ForgetSignIns();
+        }
+        UserAccountManager next = SavedLoginOutlivesRefusedReadsTests.Load();
+        Assert.Equal("restart-saved", next.OauthToken?.RefreshToken);
+        DaemonCommandTests.SetField(next, "_client", new HttpClient(epic));
+
+        await next.LoginAsync().WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal("restart-renewed", ReadSavedFileRefreshToken());
+        Assert.Equal(["restart-saved"], epic.SentTokens);
+    }
+
+    [Fact]
+    public async Task ARenewalOnAFullDiskSendsNothingAndDeletesTheReservedLinkAsync()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        using var epic = new RenewingEpic("full-renewed");
+        UserAccountManager account = LoadRunOut("full-saved", epic);
+        string reservedPath = $"{AccountPath}.{(long)PrivateField(account, "_signIn")}.reserved";
+        File.CreateSymbolicLink(reservedPath, "/dev/full");
+        try
+        {
+            Exception? failure = await Record.ExceptionAsync(() => account.LoginAsync().WaitAsync(TimeSpan.FromSeconds(10)));
+
+            Assert.IsAssignableFrom<IOException>(failure);
+            Assert.Contains("no space left on device", failure.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Empty(epic.SentTokens);
+            Assert.Null(new FileInfo(reservedPath).LinkTarget);
+            Assert.False(File.Exists(reservedPath));
+            Assert.Equal("full-saved", ReadSavedFileRefreshToken());
+        }
+        finally
+        {
+            if (new FileInfo(reservedPath).LinkTarget is not null) { File.Delete(reservedPath); }
+        }
+    }
+
+    [Fact]
+    public async Task AnImportWithARefusedFolderSendsNothingAsync()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        using var epic = new RenewingEpic("import-refused-renewed");
+        UserAccountManager account = LoadRunOut("import-refused-saved", epic);
+        Exception? failure;
+        SavedLoginOutlivesRefusedReadsTests.RefuseFolder();
+        try
+        {
+            failure = await Record.ExceptionAsync(() => account.ImportRefreshTokenAsync("handed-over").WaitAsync(TimeSpan.FromSeconds(10)));
+        }
+        finally
+        {
+            SavedLoginOutlivesRefusedReadsTests.OpenFolder();
+        }
+
+        IOException ioFailure = Assert.IsAssignableFrom<IOException>(failure);
+        Assert.Contains(AppConfig.ConfigDir, ioFailure.Message, StringComparison.Ordinal);
+        Assert.Empty(epic.SentTokens);
+        Assert.Empty(Directory.GetFiles(AppConfig.ConfigDir, "*.reserved"));
+        Assert.Equal("import-refused-saved", ReadSavedFileRefreshToken());
+    }
+
+    [Fact]
+    public async Task AnImportOnAFullDiskSendsNothingAndDeletesTheReservedLinkAsync()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        using var epic = new RenewingEpic("import-full-renewed");
+        UserAccountManager account = LoadRunOut("import-full-saved", epic);
+        string reservedPath = $"{AccountPath}.{(long)PrivateField(account, "_signIn")}.reserved";
+        File.CreateSymbolicLink(reservedPath, "/dev/full");
+        try
+        {
+            Exception? failure = await Record.ExceptionAsync(() => account.ImportRefreshTokenAsync("handed-over").WaitAsync(TimeSpan.FromSeconds(10)));
+
+            Assert.IsAssignableFrom<IOException>(failure);
+            Assert.Contains("no space left on device", failure.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Empty(epic.SentTokens);
+            Assert.Null(new FileInfo(reservedPath).LinkTarget);
+            Assert.False(File.Exists(reservedPath));
+            Assert.Equal("import-full-saved", ReadSavedFileRefreshToken());
+        }
+        finally
+        {
+            if (new FileInfo(reservedPath).LinkTarget is not null) { File.Delete(reservedPath); }
+        }
+    }
+
+    [Fact]
+    public async Task ARenewalReusesItsReservedInodeAndCreatesTheKeyBeforeAskingAsync()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        int reservedCount = 0;
+        long reservedSize = 0;
+        UnixFileMode reservedMode = UnixFileMode.None;
+        string? reservedInode = null;
+        using var epic = new RenewingEpic("inode-renewed")
+        {
+            Answering = () =>
+            {
+                string[] files = Directory.GetFiles(AppConfig.ConfigDir, "*.reserved");
+                reservedCount = files.Length;
+                if (files.Length == 1)
+                {
+                    reservedSize = new FileInfo(files[0]).Length;
+                    if (!OperatingSystem.IsWindows())
+                    {
+                        reservedMode = File.GetUnixFileMode(files[0]);
+                    }
+                    reservedInode = ReadInode(files[0]);
+                }
+            }
+        };
+        UserAccountManager account = LoadRunOut("inode-saved", epic);
+
+        await account.LoginAsync().WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(1, reservedCount);
+        Assert.True(reservedSize >= 64 * 1024, $"reserved file was {reservedSize} bytes");
+        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, reservedMode);
+        Assert.False(string.IsNullOrEmpty(reservedInode));
+        Assert.Equal(reservedInode, ReadInode(AccountPath));
+        Assert.Equal("inode-renewed", ReadSavedFileRefreshToken());
+        Assert.Empty(Directory.GetFiles(AppConfig.ConfigDir, "*.reserved"));
+
+        string keyPath = Path.Combine(AppConfig.ConfigDir, "storage.key");
+        File.Delete(AccountPath);
+        File.Delete(keyPath);
+        int keyLengthInAnswering = -1;
+        string? importInode = null;
+        using var importEpic = new RenewingEpic("import-inode-renewed")
+        {
+            Answering = () =>
+            {
+                if (File.Exists(keyPath))
+                {
+                    keyLengthInAnswering = Convert.FromBase64String(File.ReadAllText(keyPath)).Length;
+                }
+                string[] files = Directory.GetFiles(AppConfig.ConfigDir, "*.reserved");
+                if (files.Length == 1)
+                {
+                    importInode = ReadInode(files[0]);
+                }
+            }
+        };
+        UserAccountManager importer = SavedLoginOutlivesRefusedReadsTests.Load();
+        DaemonCommandTests.SetField(importer, "_client", new HttpClient(importEpic));
+
+        await importer.ImportRefreshTokenAsync("handed-over").WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(32, keyLengthInAnswering);
+        Assert.False(string.IsNullOrEmpty(importInode));
+        Assert.Equal(importInode, ReadInode(AccountPath));
+        Assert.Equal("import-inode-renewed", ReadSavedFileRefreshToken());
+        Assert.Empty(Directory.GetFiles(AppConfig.ConfigDir, "*.reserved"));
+    }
+
+    [Fact]
+    public async Task ACommandWhoseRenewalCannotReserveKeepsTheSessionSignedInAsync()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        using var epic = new RenewingEpic("stay-renewed");
+        UserAccountManager account = LoadRunOut("stay-saved", epic);
+        var codes = (RefusedSignInTests.AuthCodes)PrivateField(account, "_authProvider");
+        using SocketCommandInterface commands = SignedIn(account, epic);
+        CommandResponse failed;
+        SavedLoginOutlivesRefusedReadsTests.RefuseFolder();
+        try
+        {
+            failed = await DaemonCommandTests.SendAsync(commands, new CommandRequest { Id = "owned", Type = "get-owned-games" });
+        }
+        finally
+        {
+            SavedLoginOutlivesRefusedReadsTests.OpenFolder();
+        }
+
+        Assert.False(failed.Success);
+        Assert.Contains(AppConfig.ConfigDir, failed.Error, StringComparison.Ordinal);
+        Assert.False(failed.RequiresLogin);
+        Assert.Empty(epic.SentTokens);
+        Assert.Equal(0, codes.Prompts);
+        await AssertSignedInAsync(commands);
+    }
+
+    [Fact]
+    public async Task ALoginWhoseRenewalCannotReserveFailsWithTheWriteErrorAsync()
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+
+        using var unused = new RenewingEpic("login-full-unused");
+        LoadRunOut("login-full-saved", unused);
+        long lastSignIn = (long)typeof(UserAccountManager).GetField("_lastSignIn", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;
+        string reservedPath = $"{AccountPath}.{lastSignIn + 1}.reserved";
+        File.CreateSymbolicLink(reservedPath, "/dev/full");
+
+        string? originalSecret = Environment.GetEnvironmentVariable("PREFILL_SOCKET_SECRET");
+        Environment.SetEnvironmentVariable("PREFILL_SOCKET_SECRET", null);
+        using var proxy = new TcpListener(IPAddress.Loopback, 0);
+        proxy.Start();
+        IWebProxy originalProxy = HttpClient.DefaultProxy;
+        HttpClient.DefaultProxy = new WebProxy($"http://127.0.0.1:{((IPEndPoint)proxy.LocalEndpoint).Port}");
+        Task<TcpClient> sent = proxy.AcceptTcpClientAsync();
+        using var commands = new SocketCommandInterface(0);
+        bool sawChallenge = false;
+        JsonElement ending;
+        try
+        {
+            await commands.StartAsync();
+            object server = PrivateField(commands, "_socketServer");
+            using var client = new TcpClient();
+            await client.ConnectAsync(IPAddress.Loopback, ((IPEndPoint)((Socket)PrivateField(server, "_listener")).LocalEndPoint!).Port);
+            await ConcurrentPrefillTests.WaitUntilAsync(
+                () => ((System.Collections.IDictionary)PrivateField(server, "_clients")).Count == 1);
+
+            CommandResponse started = await DaemonCommandTests.SendAsync(commands, new CommandRequest { Id = "login", Type = "login" });
+            Assert.True(started.Success, started.Error);
+
+            while (true)
+            {
+                using JsonDocument frame = await CacheStatusTests.ReadJsonFrameAsync(client.GetStream()).WaitAsync(TimeSpan.FromSeconds(10));
+                string? frameType = frame.RootElement.GetProperty("type").GetString();
+                if (frameType == "credential-challenge")
+                {
+                    sawChallenge = true;
+                }
+                if (frameType == "auth-state")
+                {
+                    ending = frame.RootElement.GetProperty("data").Clone();
+                    break;
+                }
+            }
+
+            Assert.Equal("login-failed", ending.GetProperty("errorCode").GetString());
+            string? message = ending.GetProperty("message").GetString();
+            Assert.StartsWith("Login failed:", message, StringComparison.Ordinal);
+            Assert.Contains("no space left on device", message, StringComparison.OrdinalIgnoreCase);
+            Assert.False(ending.TryGetProperty("reasonCode", out _), ending.GetRawText());
+            Assert.False(sawChallenge, "a code was asked for");
+            Assert.False(sent.IsCompleted, "a renewal was sent");
+            Assert.Null(new FileInfo(reservedPath).LinkTarget);
+            Assert.False(File.Exists(reservedPath));
+            Assert.Equal("login-full-saved", ReadSavedFileRefreshToken());
+        }
+        finally
+        {
+            await commands.StopAsync();
+            HttpClient.DefaultProxy = originalProxy;
+            proxy.Stop();
+            if (sent.IsCompletedSuccessfully) { sent.Result.Dispose(); }
+            Environment.SetEnvironmentVariable("PREFILL_SOCKET_SECRET", originalSecret);
+            if (new FileInfo(reservedPath).LinkTarget is not null) { File.Delete(reservedPath); }
+        }
+    }
+
+    [Fact]
+    public async Task ARenewalLeavesNoReservedFileOnAnyExitAsync()
+    {
+        using var storedEpic = new RenewingEpic("exit-stored-renewed");
+        UserAccountManager stored = LoadRunOut("exit-stored-saved", storedEpic);
+        await stored.LoginAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal("exit-stored-renewed", ReadSavedFileRefreshToken());
+        Assert.Empty(Directory.GetFiles(AppConfig.ConfigDir, "*.reserved"));
+
+        using var refusedEpic = new RefusedSignInTests.TokenEndpoint(HttpStatusCode.Forbidden)
+        {
+            RefusalBody = """{"errorCode":"errors.com.epicgames.account.auth_token.invalid_refresh_token"}"""
+        };
+        UserAccountManager refused = SavedLoginOutlivesRefusedReadsTests.Load();
+        refused.OauthToken = RefusedSignInTests.SavedToken(DateTime.UtcNow.AddHours(-1));
+        DaemonCommandTests.SetField(refused, "_client", new HttpClient(refusedEpic));
+        await Assert.ThrowsAsync<EpicLoginException>(() => refused.LoginAsync(interactive: false).WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Empty(Directory.GetFiles(AppConfig.ConfigDir, "*.reserved"));
+
+        using var failedEpic = new RefusedSignInTests.TokenEndpoint(HttpStatusCode.InternalServerError);
+        UserAccountManager failed = SavedLoginOutlivesRefusedReadsTests.Load();
+        failed.OauthToken = RefusedSignInTests.SavedToken(DateTime.UtcNow.AddHours(-1));
+        DaemonCommandTests.SetField(failed, "_client", new HttpClient(failedEpic));
+        await Assert.ThrowsAsync<HttpRequestException>(() => failed.LoginAsync(interactive: false).WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Empty(Directory.GetFiles(AppConfig.ConfigDir, "*.reserved"));
+
+        using var canceledEpic = new RenewingEpic("exit-canceled-renewed") { Held = true };
+        UserAccountManager canceled = LoadRunOut("exit-canceled-saved", canceledEpic);
+        using var cancellation = new CancellationTokenSource();
+        Task canceledLogin = canceled.LoginAsync(cancellationToken: cancellation.Token);
+        await canceledEpic.Asked.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await cancellation.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceledLogin.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Empty(Directory.GetFiles(AppConfig.ConfigDir, "*.reserved"));
+
+        using var signOutEpic = new RenewingEpic("exit-logout-renewed") { Held = true };
+        UserAccountManager signedOut = LoadRunOut("exit-logout-saved", signOutEpic);
+        Task signOutLogin = signedOut.LoginAsync();
+        await signOutEpic.Asked.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        lock (UserAccountManager.StoreLock)
+        {
+            File.Delete(AccountPath);
+            UserAccountManager.ForgetSignIns();
+        }
+        signOutEpic.Answer.TrySetResult();
+        await Assert.ThrowsAsync<EpicLoginException>(() => signOutLogin.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.False(File.Exists(AccountPath));
+        Assert.Empty(Directory.GetFiles(AppConfig.ConfigDir, "*.reserved"));
     }
 
     [Fact]
@@ -644,8 +972,26 @@ public sealed class SavedLoginFileTests : IDisposable
     {
         DaemonCommandTests.SetField(account, "_client", new HttpClient(epic));
         account.OauthToken.ExpiresAt = DateTime.UtcNow.AddHours(-1);
-
-        Exception? failure = await SignInWithARefusedFolderAsync(account);
+        Action? previous = epic.Answering;
+        bool refused = false;
+        epic.Answering = () =>
+        {
+            SavedLoginOutlivesRefusedReadsTests.RefuseFolder();
+            refused = true;
+        };
+        Exception? failure;
+        try
+        {
+            failure = await Record.ExceptionAsync(() => account.LoginAsync().WaitAsync(TimeSpan.FromSeconds(10)));
+        }
+        finally
+        {
+            epic.Answering = previous;
+            if (refused)
+            {
+                SavedLoginOutlivesRefusedReadsTests.OpenFolder();
+            }
+        }
 
         Assert.IsAssignableFrom<IOException>(failure);
         account.OauthToken = null!;
@@ -763,6 +1109,24 @@ public sealed class SavedLoginFileTests : IDisposable
         }
     }
 
+    private static string ReadInode(string path)
+    {
+        var start = new ProcessStartInfo("/bin/sh")
+        {
+            RedirectStandardOutput = true,
+            UseShellExecute = false
+        };
+        start.ArgumentList.Add("-c");
+        start.ArgumentList.Add("stat -c %i \"$1\"");
+        start.ArgumentList.Add("_");
+        start.ArgumentList.Add(path);
+        using Process process = Process.Start(start)!;
+        string inode = process.StandardOutput.ReadToEnd().Trim();
+        process.WaitForExit();
+        Assert.Equal(0, process.ExitCode);
+        return inode;
+    }
+
     internal static object PrivateField(object target, string name)
         => target.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(target)!;
 
@@ -784,6 +1148,8 @@ public sealed class SavedLoginFileTests : IDisposable
     {
         public bool Held { get; init; }
 
+        public Action? Answering { get; set; }
+
         public TaskCompletionSource Asked { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public TaskCompletionSource Answer { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -800,6 +1166,7 @@ public sealed class SavedLoginFileTests : IDisposable
             // Without the token: a request that arrives counts as sent, also when its caller canceled meanwhile.
             string form = await request.Content!.ReadAsStringAsync(CancellationToken.None);
             SentTokens.Add(QueryHelpers.ParseQuery(form).GetValueOrDefault("refresh_token").ToString());
+            Answering?.Invoke();
             Asked.TrySetResult();
             if (Held)
             {
