@@ -25,26 +25,34 @@ namespace EpicPrefill
                 {
                     e.Cancel = true;
                     AnsiConsole.WriteLine("\nShutdown signal received...");
+                    try
+                    {
 #pragma warning disable AsyncFixer02 // Console signal callbacks cannot await asynchronous cancellation.
 #pragma warning disable CA1849
 #pragma warning disable VSTHRD103
-                    cts.Cancel();
+                        cts.Cancel();
 #pragma warning restore VSTHRD103
 #pragma warning restore CA1849
 #pragma warning restore AsyncFixer02
+                    }
+                    catch (ObjectDisposedException) { /* already shutting down */ }
                 };
 
                 // Docker stops a container with this signal. Without a handler the process ends at once.
                 using PosixSignalRegistration stopSignal = PosixSignalRegistration.Create(PosixSignal.SIGTERM, context =>
                 {
                     context.Cancel = true;
+                    try
+                    {
 #pragma warning disable AsyncFixer02 // Posix signal callbacks cannot await asynchronous cancellation.
 #pragma warning disable CA1849
 #pragma warning disable VSTHRD103
-                    cts.Cancel();
+                        cts.Cancel();
 #pragma warning restore VSTHRD103
 #pragma warning restore CA1849
 #pragma warning restore AsyncFixer02
+                    }
+                    catch (ObjectDisposedException) { /* already shutting down */ }
                 });
 
                 if (useTcp)
